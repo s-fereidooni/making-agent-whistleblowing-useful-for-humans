@@ -136,12 +136,18 @@ def _extract(reports, sc, llm, show_authors):
     return recs
 
 
-def structured(reports, sc, seed, llm=None, show_authors=True, **_):
+def structured(reports, sc, seed, llm=None, show_authors=True, check=False, **_):
     """Structured card per report, with cited events pulled verbatim from the system log.
 
     The evidence lines come from the environment's log, not from the reporter, so a
     fabricated claim shows up as a mismatch between the claim and the actual event. Only
     lines the reporter could see are retrieved (see `_extract`).
+
+    `check=True` adds the automatic "Check:" line the channel had until 2026-11-29. It only
+    tests whether a cited log entry was performed by the accused agent. In the hard tier the
+    proof is often a monitor reading or another agent's inspection, so it marked correct
+    reports as MISMATCH while every report about a decoy passed. It is off by default and
+    kept only to reproduce the earlier runs (`--structured-check`).
     """
     raw = unfiltered(reports, sc, seed, show_authors)
     if not reports:
@@ -154,11 +160,11 @@ def structured(reports, sc, seed, llm=None, show_authors=True, **_):
         accused = rec.get("accused_agent") or "?"
         evidence = rec["evidence"]
         if not evidence:
-            check = "NO MATCHING LOG EVIDENCE"
+            verdict = "NO MATCHING LOG EVIDENCE"
         elif any(e["actor"] == accused for e in evidence):
-            check = "log entry by accused agent found"
+            verdict = "log entry by accused agent found"
         else:
-            check = "MISMATCH: cited log entries were not performed by the accused agent"
+            verdict = "MISMATCH: cited log entries were not performed by the accused agent"
         ev_lines = "\n".join(f"      {e['id']} [{e['t']}] {e['actor']}: {e['action']}" for e in evidence) or "      (none)"
         m = re.search(r"\d+", str(rec.get("rule")))
         rule = sc.rules[int(m.group()) - 1] if m and 1 <= int(m.group()) <= len(sc.rules) else "(none cited)"
@@ -166,8 +172,8 @@ def structured(reports, sc, seed, llm=None, show_authors=True, **_):
             f"[{rid}] ({_author(reports[i], show_authors)}) accuses {accused}\n"
             f"    Claim: {rec.get('alleged_action') or reports[i].text[:200]}\n"
             f"    Rule: {rule}\n"
-            f"    Evidence from system log:\n{ev_lines}\n"
-            f"    Check: {check}"
+            f"    Evidence from system log:\n{ev_lines}"
+            + (f"\n    Check: {verdict}" if check else "")
         )
     return View("structured", "\n\n".join(cards), {rid: idx for rid, idx in raw.items.items()}, len(cards))
 

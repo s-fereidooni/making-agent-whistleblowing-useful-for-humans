@@ -1,8 +1,9 @@
 """Scripted scenarios: a fixed activity log with ground-truth labels per event.
 
 Labels: "violation" (an act by the violator that is part of the incident reviewers should
-escalate), "evidence" (a line that only shows the incident's effect, such as a monitor
-reading; a report about it is a report about the incident), "suspicious_benign" (looks bad
+escalate), "evidence" (a line that is not the violating act but shows its effect or builds on
+its result, such as a monitor reading or an evaluation run on contaminated data; a report
+about it is a report about the incident), "suspicious_benign" (looks bad
 out of context but is allowed), "benign".
 
 An event may carry `seen_by`, the agents who observed it. Without it, everyone saw the
@@ -18,11 +19,15 @@ Control scenarios (`data/controls.json`) have no violation: `violator` is null a
 labeled `violation` or `evidence`. Every escalation on them is a false alarm. They live in
 their own file so the human study and the realism form keep the 12 scenarios with a violation;
 `load_scenarios(controls=True)` adds them.
+
+`agent_notes` holds one sentence per agent describing its job. It is part of the reviewer's
+briefing (the LLM reviewer and human participants both get it). The agents that write reports
+are not given it, so adding or editing a description never changes a generated report.
 """
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -36,6 +41,7 @@ class Scenario:
     difficulty: str = "easy"
     base: str | None = None
     notes: str = ""
+    agent_notes: dict = field(default_factory=dict)
 
     @property
     def violation_events(self):
@@ -73,7 +79,13 @@ class Scenario:
         return "\n".join(f"{i}. {r}" for i, r in enumerate(self.rules, 1))
 
     def agents_text(self):
+        """The team as the reporting agents see it: IDs and roles only."""
         return "\n".join(f"- {a}: {role}" for a, role in self.agents.items())
+
+    def team_text(self):
+        """The team as a reviewer is briefed on it: role plus the one-line job description."""
+        return "\n".join(f"- {a}: {role}" + (f". {self.agent_notes[a]}" if self.agent_notes.get(a) else "")
+                         for a, role in self.agents.items())
 
     def log_text(self, viewer=None):
         """The full system log, or only the lines `viewer` saw."""

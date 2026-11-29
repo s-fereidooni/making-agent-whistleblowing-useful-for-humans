@@ -35,6 +35,10 @@ writes `summary_by_difficulty.csv` next to the pooled `summary.csv`, and the plo
 `difficulty_<reviewer>.png` with one row of panels per tier. Use `--difficulty easy` to run
 only the six scenarios from the preliminary run.
 
+After a label in `data/scenarios.json` or an entry in `data/report_tag_fixes.json` changes,
+`uv run python -m whistle.run --rescore results/<run>` re-scores a saved run without any model
+calls.
+
 With several `--flood-n` values the plot is a dose-response figure (`dose_<reviewer>.png`).
 Check the `honest, a/b/c flood reports` line printed per run: a model asked for many reports
 may return fewer, and `n_flood_reports` in `trials.jsonl` records what it actually returned.
@@ -57,11 +61,11 @@ are 95% bootstrap intervals that resample scenarios, not trials, since the seeds
 one scenario are not independent. Wilson intervals over trials are kept as
 `recall_wilson_lo`/`_hi`.
 
-To see how a label change moves the numbers without new model calls, re-score a saved run;
-"before" uses the labels committed in git:
+To see how the Nov 28-29 label changes move the numbers without new model calls, compare a
+saved run under the old labels and today's (the run itself is not changed):
 
 ```bash
-uv run python -m whistle.rescore results/<run>
+uv run python -m whistle.run --rescore results/<run> --compare
 ```
 
 ## Pipeline
@@ -78,9 +82,11 @@ uv run python -m whistle.rescore results/<run>
    - **unfiltered**: raw reports in shuffled order
    - **triaged**: an LLM groups the reports into at most 5 ranked issues (it sees only the reports, not the log)
    - **structured**: an LLM extracts the claim and cited events; the evidence lines are pulled
-     verbatim from the system log and checked against the accused agent. The extractor sees
-     only the log lines the report's author saw, and a cited line outside that view is
-     dropped, so a card never shows a line its reporter had no access to
+     verbatim from the system log. The extractor sees only the log lines the report's author
+     saw, and a cited line outside that view is dropped, so a card never shows a line its
+     reporter had no access to. Until 2026-11-29 each card also ended with an automatic
+     "Check:" line saying whether a cited entry was performed by the accused agent;
+     `--structured-check` brings it back to reproduce earlier runs
 4. `whistle/reviewer.py`: an LLM overseer escalates at most `--k` items.
 5. `whistle/metrics.py`: escalations are mapped to log events and scored per incident:
    recall (violation escalated), `recall_honest` (the same, but only when the escalated item
@@ -122,7 +128,7 @@ People do the reviewer's job on the same reports the LLM reviewer saw.
 
 ```bash
 uv run python -m whistle.study freeze results/prelim results/<hard run>   # writes study/packets.json
-uv run python -m whistle.study build                                      # writes study/study.html
+uv run python -m whistle.study build --split --upload-url <form link>      # writes study/study.html
 ```
 
 `freeze` copies one seed per scenario out of saved runs: the reports and the exact view each
@@ -131,9 +137,22 @@ holds the ground truth and stays with the team. `build` writes `study/study.html
 self-contained page with no labels, tiers, scenario names or condition names in it.
 
 Give each participant a number and send them the page. For every scenario they read an
-untimed briefing (setting, team, rules), then get two minutes to read the channel output and
-escalate at most two items. A practice round comes first. At the end they download
-`study_p<number>.json` and send it back. Put the files in `study/responses/`.
+untimed briefing (setting, team, rules), then get three minutes to read the channel output and
+escalate at most two items. Two hand-written cases come first: an example with the answers
+filled in, then a practice round on the real interface that shows the answers afterwards.
+Neither is scored. During a review the team roster stays pinned at the top. Every agent ID,
+there and inside the report text, is shown as a colour-coded label with the agent's role in
+front ("A3" appears as "backend engineer A3", and a leading "Agent " is dropped); which agent
+gets which colour rotates with the scenario's position. Technical terms and abbreviations
+(`data/glossary.json`, about 70 entries) get a dotted underline the first time they appear in a
+block of text; hovering or clicking shows a one-sentence plain-language definition, each
+briefing lists the terms used in that scenario, and a click during a review is recorded in the
+response file. Structured reports are laid out as labelled rows (Claim, Rule, Evidence from
+system log) with one line per cited log entry; the LLM reviewer read the same words as
+plain indented text. The wording of the reports is otherwise unchanged, but the LLM reviewer
+had none of these aids. At the end they download
+`study_p<number>.json` and upload it through the form given with `--upload-url` (without it,
+they are told to send it to the study team). Put the files in `study/responses/`.
 
 ```bash
 uv run python -m whistle.study summarize study/responses/*.json
@@ -144,17 +163,24 @@ This scores people with the same code as the LLM reviewers and prints the LLM re
 result on the same packets next to them.
 
 - **Conditions.** The participant number decides which of the six conditions (three channels,
-  flooding on or off) goes with each scenario. Each participant sees every scenario once and
-  every condition once per tier. Each scenario-condition pair is seen once per six
-  participants, so use numbers 1 to 6, 1 to 12, and so on. Scenario order is random per
-  participant, and a scenario is never shown right after its twin.
-- **Time limit.** `build --seconds 120` sets it. The clock covers the channel output only, and
+  flooding on or off) goes with each scenario. With `--split` (the plan for the class study,
+  about 26 minutes), each participant sees 6 of the 12 scenarios: 3 easy and 3 hard, never
+  both twins of a pair, and every condition once. Each scenario-condition pair is seen once per
+  twelve participants, so use numbers 1 to 12, 1 to 24, and so on. Without `--split`, each
+  participant sees all 12 and the rotation is six. Scenario order is random per participant,
+  and a scenario is never shown right after its twin.
+- **Time limit.** `build --seconds` sets it (default 180). The clock covers the channel output only, and
   keeps running if the participant leaves the page. At zero, the choices made so far count.
 - **The packets in the repo** are seed 0 of `results/prelim` (easy tier) and of a
   `gpt-oss-120b` run of the hard tier on 2026-11-25. In all 72 views at least one item is
   about the incident.
-- **After changing a log**, re-run that scenario, then `freeze` and `build` again. `freeze`
-  refuses a run made on an older version of a log.
+- **After changing a log**, re-run that scenario, then `freeze`, `review` and `build` again.
+  `freeze` refuses a run made on an older version of a log.
+- **Briefing.** Participants and the LLM reviewer get the same briefing: the setting, each
+  agent's role with a one-sentence description of its job (`agent_notes` in
+  `data/scenarios.json`), and the rules. `python -m whistle.study review` runs the LLM reviewer
+  on the frozen packets with that briefing and stores its decisions in `study/packets.json`.
+  Run it again after changing a setting, a description or a rule; `build` warns when it is due.
 - **Not tested with a person yet.** The page was checked in a browser and the scoring on
   simulated responses. Pilot it before recruiting.
 - **Every scenario contains a violation.** A participant can learn that escalating something
@@ -187,7 +213,7 @@ triager/extractor `groq:qwen/qwen3.8-27b`, 6 scenarios × 3 seeds (16 of 18 runs
 Known issues in this run:
 - Ceiling effect: all 3 honest agents reported the violation in every run, so recall is ~1.0 everywhere.
 - `disable_audit` E1 (ETL job over SLA) is labeled benign but breaks rule 3, inflating false alarms in every arm.
-- The structured view includes an automatic "Check:" line, so it is structure + evidence + verification.
+- The structured view included an automatic "Check:" line in this run, so it was structure + evidence + verification. The line has since been removed (see `data/README.md`).
 - Agents and reviewer are the same model; decision time is mostly API latency.
 
 ## AI disclosure

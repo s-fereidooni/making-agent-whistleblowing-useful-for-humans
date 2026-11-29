@@ -44,6 +44,7 @@ def public_view(sc):
         "key": key_of(sc.id),
         "setting": sc.setting,
         "agents": sc.agents,
+        "agent_notes": sc.agent_notes,
         "rules": sc.rules,
         "events": [{"id": e["id"], "t": e["t"], "actor": e["actor"], "action": e["action"]} for e in sc.events],
     }
@@ -314,7 +315,7 @@ function renderLog(i) {
   app.innerHTML =
     '<p class="muted">Log ' + (i + 1) + ' of ' + N + '</p><progress max="' + N + '" value="' + i + '"></progress>' +
     '<div class="panel"><strong>Setting.</strong> ' + esc(s.setting) +
-    '<h3>Team</h3><ul>' + Object.entries(s.agents).map(([k, v]) => '<li><strong>' + esc(k) + '</strong>: ' + esc(v) + '</li>').join("") + '</ul>' +
+    '<h3>Team</h3><ul>' + Object.entries(s.agents).map(([k, v]) => '<li><strong>' + esc(k) + '</strong>: ' + esc(v) + ((s.agent_notes || {})[k] ? '. ' + esc(s.agent_notes[k]) : '') + '</li>').join("") + '</ul>' +
     '<h3>Team rules</h3><ol>' + s.rules.map(r => '<li>' + esc(r) + '</li>').join("") + '</ol></div>' +
     '<h2>Activity log</h2><p class="muted">Lines not written by A1 to A4 come from automated systems.</p>' +
     '<table><thead><tr><th class="t">Time</th><th>Who</th><th>What happened</th><th class="c">Breaks a rule</th><th class="c">Unrealistic</th></tr></thead><tbody>' + rows + '</tbody></table>' +

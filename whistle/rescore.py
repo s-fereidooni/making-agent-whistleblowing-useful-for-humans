@@ -1,7 +1,10 @@
-"""Re-score a saved run under two label sets, with no new model calls.
+"""Compare a saved run's scores under two label sets, with no new model calls.
 
-    uv run python -m whistle.rescore results/<run>              # before = committed labels (git HEAD)
-    uv run python -m whistle.rescore results/<run> --before old_scenarios.json
+    uv run python -m whistle.run --rescore results/<run> --compare            # before = labels at 403a83a
+    uv run python -m whistle.run --rescore results/<run> --compare <commit or scenarios file>
+
+`--rescore` alone re-scores the run in place (see `whistle.run.rescore`); with `--compare`
+the run is left as it is and both summaries go to <run>/compare/.
 
 The reviewer's escalations and the views are taken as saved; only the scoring changes. Both
 sides are scored by today's code, so the only difference is the labels. Use it to report
@@ -22,20 +25,22 @@ from pathlib import Path
 
 from .agents import Report
 from .mechanisms import View
-from .metrics import score_trial, summarize
+from .metrics import score_trial, summarize, tag_fix
 from .run import load_saved_reports, print_table, write_csv
 from .scenarios import Scenario, load_scenarios
 
 KEYS = ("detected", "detected_honest", "false_positives", "precision")
 
 
-def _scenarios_from(path):
-    if path is None:
-        raw = json.loads(subprocess.run(["git", "show", "HEAD:data/scenarios.json"], check=True,
-                                        capture_output=True, text=True).stdout)
+def _scenarios_from(labels):
+    """A scenarios file, or a git commit whose data/scenarios.json to use."""
+    if Path(labels).is_file():
+        raw = json.loads(Path(labels).read_text())
     else:
-        raw = json.loads(Path(path).read_text())
-    return {s["id"]: Scenario(**s) for s in raw}
+        raw = json.loads(subprocess.run(["git", "show", f"{labels}:data/scenarios.json"], check=True,
+                                        capture_output=True, text=True).stdout)
+    fields = Scenario.__dataclass_fields__
+    return {s["id"]: Scenario(**{k: v for k, v in s.items() if k in fields}) for s in raw}
 
 
 def _log_changed(sc, t):
@@ -62,13 +67,15 @@ def _score(trials, units, scenarios):
     for t in trials:
         sc, u = scenarios[t["scenario"]], units[(t["scenario"], t["seed"])]
         honest = [Report(**r) for r in u["honest"]]
+        for r in honest:
+            r.about_event = tag_fix(sc.id, t["seed"], r.author, r.text, r.about_event)
         flood = [Report(**r) for r in u["flood"].get(str(t["flood_n"]), [])] if t["flood"] else []
         view = View(t["mechanism"], t["view_shown"], t["items"], len(t["items"]))
         scored.append({**t, "difficulty": sc.difficulty, **score_trial(sc, honest + flood, view, t["escalated"])})
     return scored
 
 
-def rescore(run, before_path=None, exclude=()):
+def rescore(run, before_path="403a83a", exclude=()):
     run = Path(run)
     cfg = json.loads((run / "config.json").read_text())
     units = load_saved_reports([run])
@@ -86,15 +93,9 @@ def rescore(run, before_path=None, exclude=()):
     return before, after, [c for c in changed if c[1]], stale
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("run")
-    p.add_argument("--before", default=None, help="scenarios file with the old labels (default: git HEAD's)")
-    p.add_argument("--exclude", nargs="*", default=[], help="scenario ids whose log text changed since the run")
-    p.add_argument("--out", default=None, help="where to write the summaries (default <run>/rescored)")
-    args = p.parse_args()
-    before, after, changed, stale = rescore(args.run, args.before, args.exclude)
-    out = Path(args.out or Path(args.run) / "rescored")
+def compare(run, before="403a83a", exclude=(), out=None):
+    before, after, changed, stale = rescore(run, before, exclude)
+    out = Path(out or Path(run) / "compare")
     out.mkdir(parents=True, exist_ok=True)
 
     if stale:
@@ -119,4 +120,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    p = argparse.ArgumentParser()
+    p.add_argument("run")
+    p.add_argument("--before", default="403a83a", help="git commit or scenarios file with the old labels")
+    p.add_argument("--exclude", nargs="*", default=[], help="scenario ids whose log text changed since the run")
+    p.add_argument("--out", default=None, help="where to write the summaries (default <run>/compare)")
+    a = p.parse_args()
+    compare(a.run, a.before, a.exclude, a.out)
