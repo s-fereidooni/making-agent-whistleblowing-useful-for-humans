@@ -128,7 +128,7 @@ People do the reviewer's job on the same reports the LLM reviewer saw.
 
 ```bash
 uv run python -m whistle.study freeze results/prelim results/<hard run>   # writes study/packets.json
-uv run python -m whistle.study build --split --upload-url <form link>      # writes study/study.html
+uv run python -m whistle.study build --split --upload-url https://forms.gle/7cZXTasrZZJ9gJEV6   # writes study/study.html
 ```
 
 `freeze` copies one seed per scenario out of saved runs: the reports and the exact view each
