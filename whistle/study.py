@@ -3,7 +3,7 @@
     uv run python -m whistle.study freeze results/prelim results/<hard run>   # writes study/packets.json
     uv run python -m whistle.study review                                     # LLM reviewer on those packets
     uv run python -m whistle.study build                                      # writes study/study.html
-    uv run python -m whistle.study summarize study/responses/*.json
+    uv run python -m whistle.study summarize study/responses/*     # .json files or the form's .csv export
 
 `freeze` copies one (scenario, seed) per scenario out of saved runs: the reports, and the
 exact view each mechanism produced with and without flooding. Nothing is regenerated, so
@@ -35,11 +35,14 @@ numbers get the opposite:
 so each (scenario, condition) pair is seen once per twelve participants.
 
 Each scenario has an untimed briefing (setting, team, what each agent does, rules) and then a timed review of the
-channel output, where the participant escalates at most k items. At the end they download a
-JSON file and send it back. Nothing leaves their machine otherwise.
+channel output, where the participant escalates at most k items. At the end the page shows
+their answers as text, which they copy into the form given with `--upload-url` (a Google Form
+with one long-answer question and email collection off, so no name is attached). Nothing
+leaves their machine otherwise. A download of the same text is offered as a backup.
 
-`summarize` scores the returned files with the same code as the LLM reviewers and prints the
-LLM reviewer's result on the same packets next to them.
+`summarize` scores the returned answers with the same code as the LLM reviewers and prints the
+LLM reviewer's result on the same packets next to them. It reads `.json` files and the form's
+CSV export (Responses > Download responses), taking every cell that holds a response.
 """
 
 import argparse
@@ -376,7 +379,7 @@ def build(packets_path, out, seconds, upload_url=None, split=False):
     print(f"wrote {out}  ({per_person} of {len(public)} scenarios per participant, {seconds}s limit, k={data['k']}, "
           f"dataset {page['dataset']}, about {minutes} minutes per participant)")
     print(f"use participant numbers 1 to a multiple of {len(CONDITIONS) * (2 if split else 1)} to keep the conditions balanced")
-    print(f"upload link on the last screen: {upload_url}" if upload_url else "no --upload-url: participants are told to send the file to the study team")
+    print(f"form link on the last screen: {upload_url}" if upload_url else "no --upload-url: participants are told to send their answers to the study team")
 
 
 # ---------------------------------------------------------------- summarize
@@ -391,6 +394,39 @@ def _trial(sc, p, mech, flood_on, escalated, k, reviewer, extra):
             "escalated": " ".join(escalated), **extra, **score_trial(sc, reports, view, escalated)}
 
 
+def read_responses(files):
+    """(source, response) pairs from .json files and from CSV exports of the form.
+
+    In a CSV every cell that parses as a response (a JSON object with "study_version") counts,
+    so the column name doesn't matter. Rows without one are reported.
+    """
+    csv.field_size_limit(1 << 24)
+    out = []
+    for f in files:
+        f = Path(f)
+        if f.suffix.lower() != ".csv":
+            out.append((str(f), json.loads(f.read_text())))
+            continue
+        with open(f, newline="", encoding="utf-8-sig") as fh:
+            for i, row in enumerate(csv.reader(fh)):
+                found, bad = [], False
+                for cell in row:
+                    cell = cell.strip()
+                    if cell.startswith("{"):
+                        try:
+                            r = json.loads(cell)
+                        except json.JSONDecodeError:
+                            print(f"WARNING {f} row {i + 1}: a cell starts like a response but isn't complete JSON (cut off when copying?)")
+                            bad = True
+                            continue
+                        if isinstance(r, dict) and "study_version" in r:
+                            found.append(r)
+                if i and not found and not bad:
+                    print(f"WARNING {f} row {i + 1}: no response in this row")
+                out += [(f"{f} row {i + 1}", r) for r in found]
+    return out
+
+
 def summarize(files, packets_path, out):
     from .run import print_table, write_csv
 
@@ -401,8 +437,7 @@ def summarize(files, packets_path, out):
     slot_cache = {}
 
     human, seen, comments, versions = [], Counter(), [], Counter()
-    for f in files:
-        r = json.loads(Path(f).read_text())
+    for f, r in read_responses(files):
         versions[(r.get("dataset"), r.get("limit_seconds"), r.get("k"))] += 1
         who = r.get("participant")
         if not isinstance(who, int):
@@ -705,7 +740,7 @@ function renderIntro() {
     '</select>' +
     '<p class="error" id="err" role="alert"></p>' +
     '<div class="row"><span></span><button class="primary" id="next">See the example</button></div>' +
-    '<p class="muted small">Do this in one sitting, on your own, without looking anything up. Taking part is voluntary and you can stop at any time. No name is recorded and nothing is sent anywhere: at the end you download a small file and ' + (DATA.upload_url ? 'upload it through a form' : 'send it to the study team') + '.</p>';
+    '<p class="muted small">Do this in one sitting, on your own, without looking anything up. Taking part is voluntary and you can stop at any time. No name is recorded and nothing is sent from this page: at the end you copy your answers ' + (DATA.upload_url ? 'into a short form' : 'and send them to the study team') + '.</p>';
   document.getElementById("next").onclick = () => {
     const pid = Number(document.getElementById("pid").value), exp = document.getElementById("exp").value;
     if (!Number.isInteger(pid) || pid < 1 || pid > 999 || !exp) { document.getElementById("err").textContent = "Please enter your participant number and choose your experience."; return; }
@@ -859,19 +894,28 @@ function renderDone() {
   const name = "study_p" + String(state.participant).padStart(2, "0") + ".json";
   app.innerHTML =
     '<h1>All ' + N + ' scenarios done</h1><progress max="' + N + '" value="' + N + '"></progress>' +
-    (DATA.upload_url
-      ? '<p>Thank you. Download your answers, then upload the file using the form linked below.</p>'
-      : '<p>Thank you. Download your answers and send the file to the study team.</p>') +
+    '<p>Thank you. One last step: send us your answers.</p>' +
     '<h3><label for="comment">Any comments on the task? (optional)</label></h3>' +
     '<textarea id="comment">' + esc(state.comment) + '</textarea>' +
-    '<div class="row"><span></span><button class="primary" id="dl">Download ' + esc(name) + '</button></div>' +
-    (DATA.upload_url ? '<p><a href="' + esc(DATA.upload_url) + '" target="_blank" rel="noopener">Open the upload form</a> and attach ' + esc(name) + '.</p>' : '') +
-    '<details style="margin-top:20px"><summary>Download not working?</summary><p><label for="raw">Copy this text and send it instead.</label></p>' +
-    '<textarea id="raw" readonly style="min-height:160px;font-family:ui-monospace,monospace;font-size:.8rem"></textarea></details>' +
+    '<h3><label for="raw">Your answers</label></h3>' +
+    (DATA.upload_url
+      ? '<p>Copy all of this text and paste it into <a href="' + esc(DATA.upload_url) + '" target="_blank" rel="noopener">the study form</a>, then submit the form.</p>'
+      : '<p>Copy all of this text and send it to the study team.</p>') +
+    '<textarea id="raw" readonly style="min-height:160px;font-family:ui-monospace,monospace;font-size:.8rem"></textarea>' +
+    '<div class="row"><span class="muted small" id="copied" role="status"></span><button class="primary" id="copy">Copy answers</button></div>' +
+    '<details style="margin-top:20px"><summary>Copying not working?</summary><p>Click in the box, select all (Cmd+A or Ctrl+A) and copy. Or download the answers as a file, open it in a text editor, and paste its contents into the form.</p>' +
+    '<div class="row"><span></span><button id="dl">Download ' + esc(name) + '</button></div></details>' +
     '<p class="muted" style="margin-top:32px">Study team only: <button id="reset">Clear this browser for another participant</button></p>';
   const raw = document.getElementById("raw");
-  const text = () => JSON.stringify(collect(), null, 2);
+  const text = () => JSON.stringify(collect());
   raw.value = text();
+  raw.onfocus = () => raw.select();
+  document.getElementById("copy").onclick = async () => {
+    const msg = document.getElementById("copied");
+    raw.value = text();
+    try { await navigator.clipboard.writeText(raw.value); msg.textContent = "Copied. Now paste it into the form."; }
+    catch (e) { raw.select(); msg.textContent = "Press Cmd+C or Ctrl+C to copy the selected text."; }
+  };
   document.getElementById("comment").oninput = ev => { state.comment = ev.target.value; save(); raw.value = text(); };
   document.getElementById("dl").onclick = () => {
     const link = document.createElement("a");
@@ -880,7 +924,7 @@ function renderDone() {
     document.body.appendChild(link); link.click(); link.remove();
   };
   document.getElementById("reset").onclick = () => {
-    if (confirm("Clear the saved answers in this browser? Download the file first.")) { localStorage.removeItem(STORE); location.reload(); }
+    if (confirm("Clear the saved answers in this browser? Submit them to the form first.")) { localStorage.removeItem(STORE); location.reload(); }
   };
 }
 
@@ -912,7 +956,7 @@ def main():
     b.add_argument("--out", default="study/study.html")
     b.add_argument("--seconds", type=int, default=180, help="time limit for each review")
     b.add_argument("--split", action="store_true", help="each participant sees 6 of the 12 scenarios (3 easy, 3 hard, no twins)")
-    b.add_argument("--upload-url", help="https link (e.g. a Google Form) shown on the last screen for returning the file")
+    b.add_argument("--upload-url", help="https link to the form (e.g. a Google Form) where participants paste their answers")
     r = sub.add_parser("review", help="run the LLM reviewer on the frozen packets with today's briefing")
     r.add_argument("--packets", default="study/packets.json")
     r.add_argument("--reviewer-model", default="groq:openai/gpt-oss-120b")

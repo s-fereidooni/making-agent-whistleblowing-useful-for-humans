@@ -150,12 +150,22 @@ briefing lists the terms used in that scenario, and a click during a review is r
 response file. Structured reports are laid out as labelled rows (Claim, Rule, Evidence from
 system log) with one line per cited log entry; the LLM reviewer read the same words as
 plain indented text. The wording of the reports is otherwise unchanged, but the LLM reviewer
-had none of these aids. At the end they download
-`study_p<number>.json` and upload it through the form given with `--upload-url` (without it,
-they are told to send it to the study team). Put the files in `study/responses/`.
+had none of these aids. At the end the page shows their answers as text, with a Copy button,
+and they paste it into the form given with `--upload-url` (without it, they are told to send
+the text to the study team). Downloading the same text as `study_p<number>.json` is offered as
+a backup.
+
+The form is a Google Form with one required long-answer question ("Paste your answers here",
+response validation: Contains `study_version`) and an optional comment question. Turn off
+"Collect email addresses" and "Limit to 1 response" (that one forces a Google sign-in), and
+check in a private window that the form doesn't ask anyone to sign in. Then no name is attached
+to a response, which is what the page tells participants. A pasted response is about 2,000
+characters. Download the responses as CSV (Responses > Download responses) into
+`study/responses/`, which is git-ignored; `summarize` reads the CSV and any `.json` files, and
+flags a row whose paste was cut off.
 
 ```bash
-uv run python -m whistle.study summarize study/responses/*.json
+uv run python -m whistle.study summarize study/responses/*
 uv run python -m whistle.plot study/summary
 ```
 
