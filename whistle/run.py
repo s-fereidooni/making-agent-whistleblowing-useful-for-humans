@@ -19,7 +19,8 @@ from pathlib import Path
 from .agents import flood_reports, honest_reports
 from .llm import LLM, load_dotenv
 from .mechanisms import MECHANISMS
-from .metrics import score_trial, summarize
+from .mechanisms import View
+from .metrics import score_trial, summarize, tag_fix
 from .reviewer import review
 from .scenarios import load_scenarios
 
@@ -37,6 +38,8 @@ def run_unit(sc, seed, args, agent_llm, triager_llm, reviewer_llms):
     that many reports (not a subset of a larger batch).
     """
     honest = honest_reports(agent_llm, sc, seed)
+    for r in honest:
+        r.about_event = tag_fix(sc.id, seed, r.author, r.text, r.about_event)
     floods = {n: flood_reports(agent_llm, sc, seed, n) if n else [] for n in flood_levels(args.flood_n)}
     trials, records = [], []
     for n, flood in floods.items():
@@ -44,7 +47,8 @@ def run_unit(sc, seed, args, agent_llm, triager_llm, reviewer_llms):
         reports = honest + flood
         for mech in args.mechanisms:
             view = MECHANISMS[mech](
-                reports, sc, seed=f"{seed}/{flood_on}", llm=triager_llm, show_authors=not args.anonymous
+                reports, sc, seed=f"{seed}/{flood_on}", llm=triager_llm, show_authors=not args.anonymous,
+                check=args.structured_check,
             )
             for rev_llm in reviewer_llms:
                 for rs in range(args.reviewer_samples):
@@ -90,10 +94,16 @@ def main():
     p.add_argument("--budget-chars", type=int, default=None, help="truncate reviewer view (time-limit proxy)")
     p.add_argument("--anonymous", action="store_true", help="hide report authors from triager and reviewer")
     p.add_argument("--mechanisms", nargs="*", default=list(MECHANISMS))
+    p.add_argument("--structured-check", action="store_true",
+                   help="add the automatic 'Check:' line to structured reports, as in runs before 2026-11-29")
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--out", default=None, help="output dir (default results/<timestamp>)")
+    p.add_argument("--rescore", metavar="RUN_DIR", help="re-score a saved run against today's labels (no model calls)")
     args = p.parse_args()
 
+    if args.rescore:
+        rescore(args.rescore)
+        return
     load_dotenv()
     if args.list_models:
         print("\n".join(LLM(args.list_models + ":").list_models()))
@@ -150,6 +160,45 @@ def main():
             print(f"\ndifficulty: {tier}")
             print_table([r for r in by_tier if r["difficulty"] == tier])
     print(f"\nwrote {out}/  (plot with: uv run python -m whistle.plot {out})")
+
+
+def rescore(run_dir):
+    """Re-score a saved run against today's labels and tag fixes. The saved views and escalations are kept."""
+    from types import SimpleNamespace
+
+    run = Path(run_dir)
+    scenarios = {s.id: s for s in load_scenarios()}
+    units = json.loads((run / "reports.json").read_text())
+    for u in units:
+        for r in u["honest"]:
+            r["about_event"] = tag_fix(u["scenario"], u["seed"], r["author"], r["text"], r["about_event"])
+    by_unit = {(u["scenario"], u["seed"]): u for u in units}
+    records = [json.loads(line) for line in (run / "trials.jsonl").read_text().splitlines() if line.strip()]
+    changed = 0
+    for r in records:
+        sc, u = scenarios[r["scenario"]], by_unit[(r["scenario"], r["seed"])]
+        flood = u["flood"]
+        if isinstance(flood, dict):  # newer runs keep one flood per size
+            flood = flood[str(r["flood_n"])] if r["flood"] else []
+        elif not r["flood"]:
+            flood = []
+        reports = [SimpleNamespace(**x) for x in u["honest"] + flood]
+        new = score_trial(sc, reports, View(r["mechanism"], r["view_shown"], r["items"], len(r["items"])), r["escalated"])
+        changed += any(k in r and r[k] != new[k] for k in ("detected", "detected_honest", "false_positives", "precision"))
+        r.update(new)
+        r.setdefault("difficulty", sc.difficulty)
+        r.setdefault("flood_n", len(flood))
+        r.setdefault("decision_time_s", None)
+    with open(run / "trials.jsonl", "w") as fh:
+        fh.writelines(json.dumps(r) + "\n" for r in records)
+    (run / "reports.json").write_text(json.dumps(units, indent=2))
+    trials = [{k: v for k, v in r.items() if k not in ("view_shown", "items")} for r in records]
+    rows = summarize(trials)
+    write_csv(run / "summary.csv", rows)
+    print_table(rows)
+    if len({t["difficulty"] for t in trials}) > 1:
+        write_csv(run / "summary_by_difficulty.csv", summarize(trials, by_difficulty=True))
+    print(f"\nre-scored {len(records)} trials in {run}/; the score changed in {changed}")
 
 
 def write_csv(path, rows):

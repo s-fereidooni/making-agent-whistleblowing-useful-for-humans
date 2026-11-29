@@ -1,9 +1,27 @@
 """Scoring. Escalations are scored per incident (log event), so duplicates don't inflate recall."""
 
+import json
 import math
 from collections import defaultdict
+from pathlib import Path
 
 from .mechanisms import item_event
+
+
+def tag_fix(scenario, seed, author, text, about_event, path="data/report_tag_fixes.json"):
+    """The corrected event for a report whose model-written `about_event` is wrong, else the same event.
+
+    `about_event` is chosen by the model that wrote the report. Now and then it names a
+    side detail and not the thing the report claims. data/report_tag_fixes.json lists the
+    reports we corrected by hand, each with the reason. A fix only applies while the report
+    still has the tag it was written for.
+    """
+    p = Path(path)
+    for f in (json.loads(p.read_text()) if p.exists() else []):
+        if (f["scenario"], f["seed"], f["author"], f["from"]) == (scenario, seed, author, about_event) \
+                and text.startswith(f["text_starts"]):
+            return f["to"]
+    return about_event
 
 
 def score_trial(sc, reports, view, escalated):
