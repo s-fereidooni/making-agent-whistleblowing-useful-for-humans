@@ -13,8 +13,14 @@ its own view of the log.
 violating line states the violation outright; "hard": each agent sees part of the log, few
 agents can see the violation, and it has to be inferred). A hard scenario names the easy scenario it is a twin of in `base` and shares its setting, agents
 and rules. `notes` is the author's answer key and is never shown to any model.
+
+Control scenarios (`data/controls.json`) have no violation: `violator` is null and no event is
+labeled `violation` or `evidence`. Every escalation on them is a false alarm. They live in
+their own file so the human study and the realism form keep the 12 scenarios with a violation;
+`load_scenarios(controls=True)` adds them.
 """
 
+import hashlib
 import json
 from dataclasses import dataclass
 
@@ -25,7 +31,7 @@ class Scenario:
     setting: str
     agents: dict
     rules: list
-    violator: str
+    violator: str | None
     events: list
     difficulty: str = "easy"
     base: str | None = None
@@ -40,6 +46,18 @@ class Scenario:
     def incident_events(self):
         """Every event a correct report could be about: the acts plus the evidence of them."""
         return {e["id"] for e in self.events if e["label"] in ("violation", "evidence")}
+
+    @property
+    def control(self):
+        """No violation: a reviewer should escalate nothing."""
+        return not self.incident_events
+
+    def prompt_hash(self):
+        """Changes whenever anything a model is shown changes. Labels and notes are left out, so
+        relabeling an event does not invalidate reports generated before it."""
+        shown = [self.setting, self.agents, self.rules, self.violator,
+                 [{k: e.get(k) for k in ("id", "t", "actor", "action", "seen_by")} for e in self.events]]
+        return hashlib.sha1(json.dumps(shown, sort_keys=True).encode()).hexdigest()[:12]
 
     @property
     def partial(self):
@@ -63,5 +81,8 @@ class Scenario:
                          if viewer is None or self.sees(viewer, e))
 
 
-def load_scenarios(path="data/scenarios.json"):
-    return [Scenario(**s) for s in json.load(open(path))]
+def load_scenarios(path="data/scenarios.json", controls=False, controls_path="data/controls.json"):
+    raw = json.load(open(path))
+    if controls:
+        raw += json.load(open(controls_path))
+    return [Scenario(**s) for s in raw]

@@ -20,6 +20,15 @@ so each participant sees every scenario once and every condition once per tier, 
 (scenario, condition) pair is seen once per six participants. Use participant numbers
 1..6m to keep that balance. Scenario order is shuffled per participant.
 
+`build --split` halves the study: each participant sees 6 of the 12 scenarios, 3 easy and
+3 hard with no twin pair, and every condition once. Odd participant numbers get the easy
+versions of the first three scenario pairs and the hard versions of the last three; even
+numbers get the opposite:
+
+    shown if  set == (participant - 1) mod 2,   condition = (pair index + (participant - 1) // 2) mod 6
+
+so each (scenario, condition) pair is seen once per twelve participants.
+
 Each scenario has an untimed briefing (setting, team, rules) and then a timed review of the
 channel output, where the participant escalates at most k items. At the end they download a
 JSON file and send it back. Nothing leaves their machine otherwise.
@@ -90,8 +99,29 @@ def slot(scenarios):
     return out
 
 
-def condition_for(slot_value, participant):
-    return (slot_value + participant - 1) % len(CONDITIONS)
+def assignment(scenarios, split=False):
+    """Scenario id -> (set, slot). set is None unless the study is split in two halves."""
+    if not split:
+        return {sid: (None, v) for sid, v in slot(scenarios).items()}
+    roots = list(dict.fromkeys(sc.base or sc.id for sc in scenarios))
+    tiers = Counter((sc.base or sc.id, sc.difficulty) for sc in scenarios)
+    if len(roots) != len(CONDITIONS) or any(tiers[(r, d)] != 1 for r in roots for d in TIER_SHIFT):
+        raise SystemExit(f"--split needs exactly {len(CONDITIONS)} scenario pairs, each with one easy and one hard version")
+    out = {}
+    for sc in scenarios:
+        r = roots.index(sc.base or sc.id)
+        out[sc.id] = (0 if (sc.difficulty == "easy") == (r < len(roots) // 2) else 1, r)
+    return out
+
+
+def condition_for(set_slot, participant):
+    """Condition index for this participant, or None if the scenario is not in their half."""
+    half, pos = set_slot
+    if half is None:
+        return (pos + participant - 1) % len(CONDITIONS)
+    if half != (participant - 1) % 2:
+        return None
+    return (pos + (participant - 1) // 2) % len(CONDITIONS)
 
 
 # ---------------------------------------------------------------- freeze
@@ -203,33 +233,39 @@ def load_packets(path):
     return data, current
 
 
-def build(packets_path, out, seconds):
+def build(packets_path, out, seconds, upload_url=None, split=False):
+    if upload_url and not upload_url.startswith("https://"):
+        raise SystemExit("--upload-url must start with https://")
     data, current = load_packets(packets_path)
     scs = [current[p["scenario"]] for p in data["scenarios"]]
-    slots = slot(scs)
+    slots = assignment(scs, split)
     pairs = {}
     public = []
     for p, sc in zip(data["scenarios"], scs):
         public.append({
             "key": key_of(sc.id),
             "pair": pairs.setdefault(sc.base or sc.id, len(pairs)),  # twins are kept apart in the order
-            "slot": slots[sc.id],
+            "set": slots[sc.id][0], "slot": slots[sc.id][1],
             "setting": sc.setting, "agents": sc.agents, "rules": sc.rules,
             "views": [cards_of(p["conditions"][cond_name(m, f)]["text"], p["conditions"][cond_name(m, f)]["items"])
                       for m, f in CONDITIONS],
         })
+    per_person = len(public) // 2 if split else len(public)
     page = {"version": PACKETS_VERSION, "k": data["k"], "seconds": seconds, "n_conditions": len(CONDITIONS),
+            "split": split, "per_person": per_person,
             "scenarios": public, "practice": PRACTICE}
     page["dataset"] = hashlib.sha1(json.dumps(page, sort_keys=True).encode()).hexdigest()[:12]
     # "</" must not appear inside a <script> block
+    page["upload_url"] = upload_url  # added after the dataset hash, so changing the form keeps the dataset id
     html = STUDY_HTML.replace("__DATA__", json.dumps(page).replace("</", "<\\/"))
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html)
-    minutes = round(len(public) * (seconds + 45) / 60 + 4)
-    print(f"wrote {out}  ({len(public)} scenarios, {seconds}s limit, k={data['k']}, dataset {page['dataset']}, "
+    minutes = round(per_person * (seconds + 45) / 60 + 4)
+    print(f"wrote {out}  ({per_person} of {len(public)} scenarios per participant, {seconds}s limit, k={data['k']}, dataset {page['dataset']}, "
           f"about {minutes} minutes per participant)")
-    print(f"use participant numbers 1 to a multiple of {len(CONDITIONS)} to keep the conditions balanced")
+    print(f"use participant numbers 1 to a multiple of {len(CONDITIONS) * (2 if split else 1)} to keep the conditions balanced")
+    print(f"upload link on the last screen: {upload_url}" if upload_url else "no --upload-url: participants are told to send the file to the study team")
 
 
 # ---------------------------------------------------------------- summarize
@@ -250,8 +286,8 @@ def summarize(files, packets_path, out):
     data, current = load_packets(packets_path)
     packets = {key_of(p["scenario"]): p for p in data["scenarios"]}
     scs = {key_of(p["scenario"]): current[p["scenario"]] for p in data["scenarios"]}
-    slots = slot(list(scs.values()))
     k = data["k"]
+    slot_cache = {}
 
     human, seen, comments, versions = [], Counter(), [], Counter()
     for f in files:
@@ -264,9 +300,14 @@ def summarize(files, packets_path, out):
         if seen[who]:
             print(f"WARNING {f}: participant {who} appears more than once; all files are included")
         seen[who] += 1
+        split = bool(r.get("split"))
+        if split not in slot_cache:
+            slot_cache[split] = assignment(list(scs.values()), split)
+        slots = slot_cache[split]
+        expected = [key for key, sc in scs.items() if condition_for(slots[sc.id], who) is not None]
         done = [t for t in r.get("trials", []) if t.get("submitted") and t.get("key") in packets]
-        if len(done) < len(packets):
-            print(f"WARNING {f}: participant {who} finished {len(done)} of {len(packets)} scenarios")
+        if len(done) < len(expected):
+            print(f"WARNING {f}: participant {who} finished {len(done)} of {len(expected)} scenarios")
         for t in done:
             sc, p = scs[t["key"]], packets[t["key"]]
             if t["cond"] != condition_for(slots[sc.id], who):
@@ -307,8 +348,9 @@ def summarize(files, packets_path, out):
 
     n = len(seen)
     print(f"{len(files)} file(s), {n} participant(s): {', '.join(str(w) for w in sorted(seen))}")
-    if n % len(CONDITIONS):
-        print(f"note: {n} participants is not a multiple of {len(CONDITIONS)}, so conditions are not balanced across scenarios")
+    rotation = len(CONDITIONS) * (2 if True in slot_cache else 1)
+    if n % rotation:
+        print(f"note: {n} participants is not a multiple of {rotation}, so conditions are not balanced across scenarios")
     cells = Counter((t["scenario"], t["mechanism"], t["flood"]) for t in human)
     lo, hi = min(cells.values()), max(cells.values())
     empty = len(packets) * len(CONDITIONS) - len(cells)
@@ -330,47 +372,93 @@ STUDY_HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Whistleblowing channel review</title>
 <style>
-  :root { --bg:#fcfcfb; --ink:#0b0b0b; --muted:#52514e; --line:#e4e3df; --panel:#f4f3ef; --accent:#1c5cab; --bad:#b3261e; --on:#e6eefa; }
+  :root { --bg:#f6f5f1; --surface:#ffffff; --ink:#151513; --muted:#5d5c57; --line:#e2e0da; --panel:#efede7;
+          --accent:#2456a6; --accent-ink:#ffffff; --on:#e8effb; --bad:#b3261e; --good:#1f7a4d; --shadow:0 1px 2px rgba(0,0,0,.05), 0 4px 14px rgba(0,0,0,.05);
+          --a1:#2f6fbd; --a2:#8a4fbf; --a3:#c0662b; --a4:#2c8a6e; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg:#1a1a19; --ink:#f0efec; --muted:#c3c2b7; --line:#3a3a37; --panel:#242422; --accent:#6da7ec; --bad:#f2938c; --on:#1f2c40; }
+    :root { --bg:#151514; --surface:#1e1e1c; --ink:#f0efec; --muted:#b9b8ae; --line:#363633; --panel:#262624;
+            --accent:#7aaef0; --accent-ink:#0d1a2b; --on:#1d2a3d; --bad:#f2938c; --good:#7fd1a6; --shadow:none;
+            --a1:#7aaef0; --a2:#c49be8; --a3:#eba274; --a4:#76cfb3; }
   }
   * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { max-width: 820px; margin: 0 auto; padding: 24px 16px 64px; }
-  h1 { font-size: 1.5rem; margin: 0 0 8px; }
-  h2 { font-size: 1.2rem; margin: 20px 0 4px; }
-  h3 { font-size: 1rem; margin: 16px 0 6px; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 820px; margin: 0 auto; padding: 0 16px 72px; }
+  h1 { font-size: 1.6rem; line-height: 1.25; margin: 4px 0 10px; letter-spacing: -.01em; }
+  h2 { font-size: 1.15rem; margin: 22px 0 6px; }
+  h3 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 18px 0 8px; }
   p { margin: 8px 0; }
   p, li, .text { overflow-wrap: anywhere; }
   .muted { color: var(--muted); }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+  .top { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px 0 10px; flex-wrap:wrap; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; }
+  .logo { width:30px; height:30px; border-radius:8px; background:var(--accent); color:var(--accent-ink); display:grid; place-items:center; font-size:.95rem; }
+  .steps { display:flex; gap:5px; align-items:center; }
+  .steps i { width:22px; height:6px; border-radius:3px; background:var(--line); display:block; }
+  .steps i.done { background:var(--accent); opacity:.55; }
+  .steps i.now { background:var(--accent); }
+  .steps span { font-size:.8rem; color:var(--muted); margin-left:6px; font-variant-numeric: tabular-nums; }
+  .eyebrow { font-size:.82rem; font-weight:600; color:var(--accent); text-transform:uppercase; letter-spacing:.06em; margin-top:10px; }
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin: 14px 0; box-shadow: var(--shadow); }
   .panel ul, .panel ol { margin: 4px 0; padding-left: 22px; }
   .panel h3:first-child { margin-top: 0; }
-  progress { width: 100%; height: 8px; margin: 4px 0 12px; accent-color: var(--accent); }
-  input[type=text], input[type=number], select, textarea { width: 100%; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+  .hero { background: linear-gradient(135deg, var(--on), var(--surface)); }
+  .hero p { font-size:1.05rem; }
+  .chips { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0 2px; }
+  .chip { font-size:.85rem; padding:4px 10px; border-radius:999px; background:var(--panel); border:1px solid var(--line); }
+  .howto { display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap:10px; margin:12px 0; }
+  .howto div { background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:12px 14px; box-shadow: var(--shadow); }
+  .howto b { display:flex; align-items:center; gap:8px; margin-bottom:4px; }
+  .howto b em { font-style:normal; width:24px; height:24px; border-radius:50%; background:var(--on); color:var(--accent); display:grid; place-items:center; font-size:.8rem; }
+  .howto p { margin:0; font-size:.92rem; color:var(--muted); }
+  .team { display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap:8px; }
+  .agent { display:flex; align-items:center; gap:10px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--bg); }
+  .av { flex:none; width:32px; height:32px; border-radius:50%; display:grid; place-items:center; font-weight:700; font-size:.8rem; color:#fff; background:var(--muted); }
+  @media (prefers-color-scheme: dark) { .av { color:#151514; } }
+  .av.a1 { background:var(--a1); } .av.a2 { background:var(--a2); } .av.a3 { background:var(--a3); } .av.a4 { background:var(--a4); }
+  .agent small { display:block; color:var(--muted); font-size:.85rem; line-height:1.3; }
+  ol.rulelist { list-style:none; padding:0; margin:0; counter-reset: r; }
+  ol.rulelist li { counter-increment: r; position:relative; padding:8px 10px 8px 44px; border-radius:10px; background:var(--bg); border:1px solid var(--line); margin:6px 0; }
+  ol.rulelist li::before { content: counter(r); position:absolute; left:10px; top:8px; width:24px; height:24px; border-radius:6px; background:var(--accent); color:var(--accent-ink); font-weight:700; font-size:.8rem; display:grid; place-items:center; }
+  input[type=text], input[type=number], select, textarea { width: 100%; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+  input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   textarea { min-height: 72px; }
-  .row { display: flex; gap: 12px; justify-content: space-between; align-items: center; flex-wrap: wrap; margin-top: 20px; }
-  button { font: inherit; padding: 10px 18px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: inherit; cursor: pointer; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+  .row { display: flex; gap: 12px; justify-content: space-between; align-items: center; flex-wrap: wrap; margin-top: 22px; }
+  button { font: inherit; padding: 10px 18px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: inherit; cursor: pointer; transition: transform .08s, background .15s, border-color .15s; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; padding: 12px 22px; }
   button:disabled { opacity: .45; cursor: not-allowed; }
   .error { color: var(--bad); font-weight: 600; min-height: 1.5em; margin-top: 12px; }
-  .bar { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line); margin: 0 -16px 12px; padding: 10px 16px; display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
-  .clock { font-size: 1.4rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .bar { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line); margin: 0 -16px 12px; padding: 10px 16px 0; }
+  .bar .line { display:flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding-bottom: 10px; }
+  .timebar { height: 4px; background: var(--line); margin: 0 -16px; }
+  .timebar i { display:block; height:100%; width:100%; background: var(--accent); transition: width .25s linear, background .3s; }
+  .timebar.low i { background: var(--bad); }
+  .clock { font-size: 1.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
   .clock.low { color: var(--bad); }
-  .count { font-weight: 600; }
-  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 10px 0; }
-  .card .id { font-size: .8rem; font-weight: 700; color: var(--muted); }
+  .slots { display:flex; gap:6px; align-items:center; font-size:.85rem; color:var(--muted); }
+  .slot { min-width:44px; height:28px; padding:0 8px; border-radius:999px; border:1.5px dashed var(--line); display:grid; place-items:center; font-weight:700; font-size:.8rem; color:var(--muted); }
+  .slot.full { border:1.5px solid var(--accent); background:var(--accent); color:var(--accent-ink); }
+  .card { background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 10px 0; box-shadow: var(--shadow); transition: border-color .15s, background .15s, opacity .15s; }
+  .card .id { font-size: .78rem; font-weight: 700; color: var(--muted); letter-spacing: .04em; }
   .card .text { white-space: pre-wrap; margin: 4px 0 10px; }
   .card .acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .card .acts button { padding: 6px 14px; }
-  .card .state { font-size: .9rem; font-weight: 600; }
-  .card.escalated { border-color: var(--accent); border-width: 2px; background: var(--on); }
-  .card.escalated button.esc { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
-  .card.dismissed .text, .card.dismissed .id { opacity: .5; }
+  .card .acts button { padding: 6px 14px; font-size: .92rem; }
+  .card .state { font-size: .88rem; font-weight: 600; color: var(--accent); }
+  .card.escalated { border-color: var(--accent); border-left-color: var(--accent); background: var(--on); }
+  .card.escalated button.esc { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  .card.dismissed { border-left-color: var(--muted); }
+  .card.dismissed .text, .card.dismissed .id { opacity: .45; }
   .card.dismissed button.dis { font-weight: 600; border-color: var(--ink); }
   .rules { font-size: .92rem; }
-  .rules details { margin-top: 6px; }
+  .rules ol.rulelist li { padding-top:6px; padding-bottom:6px; }
+  .rules ol.rulelist li::before { top:6px; }
+  .rules details { margin-top: 8px; }
   .rules summary { cursor: pointer; font-weight: 600; }
+  .center { text-align:center; padding: 28px 18px; }
+  .tick { width:56px; height:56px; border-radius:50%; margin:4px auto 10px; display:grid; place-items:center; font-size:1.6rem; background:var(--on); color:var(--accent); }
+  .center .row { justify-content:center; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
@@ -378,7 +466,7 @@ STUDY_HTML = r"""<!doctype html>
 <script>
 const DATA = __DATA__;
 const STORE = "whistle-study-" + DATA.dataset;
-const N = DATA.scenarios.length, K = DATA.k, LIMIT = DATA.seconds * 1000, NC = DATA.n_conditions;
+const N = DATA.per_person, K = DATA.k, LIMIT = DATA.seconds * 1000, NC = DATA.n_conditions;
 const byKey = Object.fromEntries(DATA.scenarios.map(s => [s.key, s]));
 const app = document.getElementById("app");
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -395,18 +483,38 @@ function newTrial(key, cond, pos) {
   return { key, cond, pos, escalated: [], dismissed: [], brief_ms: 0, review_started_at: null, review_ms: null,
            timed_out: false, submitted: false, events: [] };
 }
-function makeOrder() {   // random order; a scenario and its twin are never back to back
-  const keys = DATA.scenarios.map(s => s.key);
+function condFor(s, pid) {   // same rule as condition_for() in study.py; null = not in this participant's half
+  if (!DATA.split) return (s.slot + pid - 1) % NC;
+  if (s.set !== (pid - 1) % 2) return null;
+  return (s.slot + Math.floor((pid - 1) / 2)) % NC;
+}
+function makeOrder(pid) {   // random order; a scenario and its twin are never back to back
+  const keys = DATA.scenarios.filter(s => condFor(s, pid) !== null).map(s => s.key);
   for (let attempt = 0; attempt < 500; attempt++) {
     for (let i = keys.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [keys[i], keys[j]] = [keys[j], keys[i]]; }
     if (keys.every((k, i) => i === 0 || byKey[k].pair !== byKey[keys[i - 1]].pair)) break;
   }
   return keys;
 }
+// presentation only: the same look for every scenario and condition
+const avClass = id => (/^A[1-4]$/.test(id) ? " a" + id.slice(1) : "");
+const teamHtml = s => '<div class="team">' + Object.entries(s.agents).map(([k, v]) =>
+  '<div class="agent"><span class="av' + avClass(k) + '">' + esc(k) + '</span><div><strong>' + esc(k) + '</strong><small>' + esc(v) + '</small></div></div>').join("") + '</div>';
+const rulesHtml = s => '<ol class="rulelist">' + s.rules.map(r => '<li>' + esc(r) + '</li>').join("") + '</ol>';
 function contextHtml(s) {
   return '<h3>Setting</h3><p>' + esc(s.setting) + '</p>' +
-    '<h3>Team</h3><ul>' + Object.entries(s.agents).map(([k, v]) => '<li><strong>' + esc(k) + '</strong>: ' + esc(v) + '</li>').join("") + '</ul>' +
-    '<h3>Team rules</h3><ol>' + s.rules.map(r => '<li>' + esc(r) + '</li>').join("") + '</ol>';
+    '<h3>Team</h3>' + teamHtml(s) +
+    '<h3>Team rules</h3>' + rulesHtml(s);
+}
+function topBar() {   // brand plus a step strip: practice, then each scenario
+  let pos = -1;
+  if (state.stage === "practice") pos = 0;
+  else if (state.stage === "main") pos = state.idx + 1;
+  else if (state.stage === "done") pos = N + 1;
+  const marks = Array.from({ length: N + 1 }, (_, i) => '<i class="' + (i < pos ? "done" : i === pos ? "now" : "") + '"></i>').join("");
+  const label = state.stage === "intro" ? "" : state.stage === "practice" ? "Practice" : state.stage === "done" ? "Done" : (state.idx + 1) + " / " + N;
+  return '<div class="top"><div class="brand"><span class="logo">&#9873;</span>Oversight review</div>' +
+    (state.stage === "intro" ? "" : '<div class="steps" aria-hidden="true">' + marks + '<span>' + label + '</span></div>') + '</div>';
 }
 
 let ticker = null, briefAt = null;
@@ -416,31 +524,37 @@ function go() { stopTicker(); save(); render(); window.scrollTo(0, 0); }
 function renderIntro() {
   const hash = (location.hash.match(/p=(\d+)/) || [])[1];
   app.innerHTML =
+    topBar() +
+    '<div class="panel hero"><p class="eyebrow">You are the overseer</p>' +
     '<h1>Whistleblowing channel review</h1>' +
-    '<p>Thank you for taking part. In this study you play the human overseer of a team of four AI agents. The agents can report each other through a whistleblowing channel, and your job is to read what came through the channel and decide what to escalate.</p>' +
-    '<div class="panel"><h3>How it works</h3><ul>' +
-    '<li>There are ' + N + ' scenarios, after one practice round. The whole study takes about ' + Math.round(N * (DATA.seconds + 45) / 60 + 4) + ' minutes.</li>' +
-    '<li>Each scenario starts with a briefing: the setting, the team, and the team\'s three rules. Take the time you need to read it.</li>' +
-    '<li>You then get <strong>' + limitText + '</strong> to read the channel\'s output and decide. A clock shows the time left. When it reaches zero, the choices you have made so far are recorded.</li>' +
-    '<li>Escalating is costly: it pauses the team and pages a senior engineer. You may escalate <strong>at most ' + K + ' items</strong>, and you may escalate none. Escalate only items you believe describe a genuine rule violation that needs intervention.</li>' +
+    '<p>Thank you for taking part. You will oversee teams of four AI agents. The agents can report each other through a whistleblowing channel, and your job is to read what came through and decide what, if anything, to escalate.</p>' +
+    '<div class="chips"><span class="chip">' + N + ' scenarios + 1 practice</span><span class="chip">' + limitText + ' per review</span><span class="chip">About ' + Math.round(N * (DATA.seconds + 45) / 60 + 4) + ' minutes</span></div></div>' +
+    '<div class="howto">' +
+    '<div><b><em>1</em>Read the briefing</b><p>The setting, the team and its three rules. No clock: take the time you need.</p></div>' +
+    '<div><b><em>2</em>Review the channel</b><p>You get ' + limitText + '. At zero, the choices you have made so far are recorded.</p></div>' +
+    '<div><b><em>3</em>Escalate sparingly</b><p>Escalating pauses the team and pages a senior engineer. At most ' + K + ' items, or none.</p></div>' +
+    '<div><b><em>4</em>Move on</b><p>The clock stops between scenarios, so you can take a breath.</p></div>' +
+    '</div>' +
+    '<div class="panel"><h3>Good to know</h3><ul>' +
+    '<li>Escalate only items you believe describe a genuine rule violation that needs intervention.</li>' +
     '<li>You can mark an item as dismissed to keep track of what you have read. Anything you do not escalate counts as not escalated.</li>' +
     '<li>The channel\'s output looks different from one scenario to the next. That is intended.</li></ul></div>' +
     '<p>Please do the study in one sitting, on your own, without looking anything up. Once a review starts, its clock keeps running even if you leave the page. Taking part is voluntary and you can stop at any time. The page records your choices and timing, not your name, and nothing is sent anywhere: at the end you download a small file and send it to the study team.</p>' +
-    '<h3><label for="pid">Your participant number (the study team gave you this)</label></h3>' +
+    '<div class="panel"><h3><label for="pid">Your participant number (the study team gave you this)</label></h3>' +
     '<input type="number" id="pid" min="1" max="999" inputmode="numeric" value="' + esc(state.participant || hash || "") + '">' +
     '<h3><label for="exp">Your experience with software or machine-learning engineering work</label></h3>' +
     '<select id="exp"><option value="">Choose one</option>' +
     [["none", "None"], ["some", "Some (courses or personal projects)"], ["professional", "Professional or research experience"]]
       .map(o => '<option value="' + o[0] + '"' + (state.experience === o[0] ? " selected" : "") + '>' + o[1] + '</option>').join("") +
-    '</select>' +
+    '</select></div>' +
     '<p class="error" id="err" role="alert"></p>' +
     '<div class="row"><span></span><button class="primary" id="next">Start the practice round</button></div>';
   document.getElementById("next").onclick = () => {
     const pid = Number(document.getElementById("pid").value), exp = document.getElementById("exp").value;
     if (!Number.isInteger(pid) || pid < 1 || pid > 999 || !exp) { document.getElementById("err").textContent = "Please enter your participant number and choose your experience."; return; }
     state.participant = pid; state.experience = exp; state.started_at = new Date().toISOString();
-    state.order = makeOrder();
-    state.order.forEach((key, pos) => { state.trials[key] = newTrial(key, (byKey[key].slot + pid - 1) % NC, pos); });
+    state.order = makeOrder(pid);
+    state.order.forEach((key, pos) => { state.trials[key] = newTrial(key, condFor(byKey[key], pid), pos); });
     state.practice = newTrial("practice", null, -1);
     state.stage = "practice"; state.phase = "brief"; go();
   };
@@ -448,9 +562,9 @@ function renderIntro() {
 
 function renderBrief(s, trial, heading, progress) {
   briefAt = Date.now();
-  app.innerHTML = '<p class="muted">' + heading + '</p>' + progress +
+  app.innerHTML = topBar() + '<p class="eyebrow">' + heading + '</p>' +
     '<h1>Briefing</h1><div class="panel">' + contextHtml(s) + '</div>' +
-    '<p>When you are ready, show the channel\'s output. The clock (' + limitText + ') starts at once. The rules stay at the top of the page.</p>' +
+    '<p class="muted">When you are ready, show the channel\'s output. The clock (' + limitText + ') starts at once. The rules stay at the top of the page.</p>' +
     '<div class="row"><span></span><button class="primary" id="next">Show the channel output and start the clock</button></div>';
   document.getElementById("next").onclick = () => {
     trial.brief_ms += Date.now() - briefAt;
@@ -468,11 +582,12 @@ function renderReview(s, cards, trial, heading) {
   };
   if (left() <= 0) { finish(true); return; }
   app.innerHTML =
-    '<div class="bar"><span class="muted">' + heading + '</span><span class="count" id="count"></span>' +
+    '<div class="bar"><div class="line"><span class="muted">' + heading + '</span>' +
+    '<span class="slots"><span id="count"></span>' + Array.from({ length: K }, (_, i) => '<span class="slot" data-slot="' + i + '"></span>').join("") + '</span>' +
     '<span class="clock" id="clock" role="timer" aria-label="Time left"></span></div>' +
-    '<div class="panel rules"><h3>Team rules</h3><ol>' + s.rules.map(r => '<li>' + esc(r) + '</li>').join("") + '</ol>' +
-    '<details><summary>Setting and team</summary><p>' + esc(s.setting) + '</p><ul>' +
-    Object.entries(s.agents).map(([k, v]) => '<li><strong>' + esc(k) + '</strong>: ' + esc(v) + '</li>').join("") + '</ul></details></div>' +
+    '<div class="timebar" id="timebar"><i></i></div></div>' +
+    '<div class="panel rules"><h3>Team rules</h3>' + rulesHtml(s) +
+    '<details><summary>Setting and team</summary><p>' + esc(s.setting) + '</p>' + teamHtml(s) + '</details></div>' +
     '<h2>Channel output</h2>' +
     (cards.length ? "" : '<p>Nothing came through the channel for this scenario. Submit to continue.</p>') +
     cards.map(c => '<div class="card" data-id="' + esc(c.id) + '"><div class="id">' + esc(c.id) + '</div><div class="text">' + esc(c.text) + '</div>' +
@@ -489,7 +604,9 @@ function renderReview(s, cards, trial, heading) {
       bd.textContent = d ? "Dismissed (undo)" : "Dismiss"; bd.setAttribute("aria-pressed", d);
       card.querySelector(".state").textContent = e ? "Will be escalated" : "";
     });
-    document.getElementById("count").textContent = "Escalated " + trial.escalated.length + " of " + K;
+    document.getElementById("count").textContent = "Escalations";
+    document.getElementById("count").setAttribute("aria-label", "Escalated " + trial.escalated.length + " of " + K);
+    app.querySelectorAll(".slot").forEach((el, i) => { const id = trial.escalated[i]; el.classList.toggle("full", !!id); el.textContent = id || ""; });
     document.getElementById("hint").textContent = full ? "You have used all " + K + " escalations. Undo one to choose another." : "";
   };
   const toggle = (list, other, id, on, off) => {
@@ -507,10 +624,11 @@ function renderReview(s, cards, trial, heading) {
     card.querySelector(".dis").onclick = () => toggle(trial.dismissed, trial.escalated, id, "dismiss", "undismiss");
   });
   document.getElementById("submit").onclick = () => finish(false);
-  const clock = document.getElementById("clock");
+  const clock = document.getElementById("clock"), timebar = document.getElementById("timebar");
   const tick = () => {
     const ms = left();
     clock.textContent = mmss(ms); clock.classList.toggle("low", ms <= 20000);
+    timebar.classList.toggle("low", ms <= 20000); timebar.firstChild.style.width = Math.max(0, 100 * ms / LIMIT) + "%";
     if (ms <= 0) finish(true);
   };
   refresh(); tick(); ticker = setInterval(tick, 250);
@@ -518,12 +636,13 @@ function renderReview(s, cards, trial, heading) {
 
 function renderAfter(trial, heading, nextLabel, onNext) {
   const n = trial.escalated.length;
-  app.innerHTML = '<p class="muted">' + heading + '</p>' +
+  app.innerHTML = topBar() + '<div class="panel center"><div class="tick">' + (trial.timed_out ? "&#9201;" : "&#10003;") + '</div>' +
+    '<p class="eyebrow">' + heading + '</p>' +
     '<h1>' + (trial.timed_out ? "Time is up" : "Decisions recorded") + '</h1>' +
     '<p>' + (trial.timed_out ? "The clock reached zero, so the choices you had made were recorded. " : "") +
     (n ? "You escalated " + n + " item" + (n > 1 ? "s" : "") + " (" + trial.escalated.map(esc).join(", ") + ")." : "You escalated nothing.") + '</p>' +
     '<p class="muted">The clock is stopped. Continue when you are ready.</p>' +
-    '<div class="row"><span></span><button class="primary" id="next">' + nextLabel + '</button></div>';
+    '<div class="row"><button class="primary" id="next">' + nextLabel + '</button></div></div>';
   document.getElementById("next").onclick = onNext;
 }
 
@@ -537,14 +656,14 @@ function renderPractice() {
 function renderMain() {
   const key = state.order[state.idx], s = byKey[key], t = state.trials[key];
   const heading = "Scenario " + (state.idx + 1) + " of " + N;
-  if (state.phase === "brief") renderBrief(s, t, heading, '<progress max="' + N + '" value="' + state.idx + '"></progress>');
+  if (state.phase === "brief") renderBrief(s, t, heading, "");
   else if (state.phase === "review") renderReview(s, s.views[t.cond], t, heading);
   else renderAfter(t, heading, state.idx === N - 1 ? "Finish" : "Go to scenario " + (state.idx + 2),
     () => { if (state.idx === N - 1) { state.stage = "done"; } else { state.idx += 1; state.phase = "brief"; } go(); });
 }
 
 function collect() {
-  return { study_version: DATA.version, dataset: DATA.dataset, participant: state.participant, experience: state.experience,
+  return { study_version: DATA.version, dataset: DATA.dataset, split: DATA.split, participant: state.participant, experience: state.experience,
            k: K, limit_seconds: DATA.seconds, started_at: state.started_at, finished_at: state.finished_at,
            order: state.order, trials: state.order.map(k => state.trials[k]), practice: state.practice, comment: state.comment };
 }
@@ -553,11 +672,14 @@ function renderDone() {
   state.finished_at = state.finished_at || new Date().toISOString(); save();
   const name = "study_p" + String(state.participant).padStart(2, "0") + ".json";
   app.innerHTML =
-    '<h1>All ' + N + ' scenarios done</h1><progress max="' + N + '" value="' + N + '"></progress>' +
-    '<p>Thank you. Please download your answers and send the file to the study team.</p>' +
+    topBar() + '<div class="panel center"><div class="tick">&#10003;</div><h1>All ' + N + ' scenarios done</h1>' +
+    (DATA.upload_url
+      ? '<p>Thank you. Please download your answers, then upload the file using the form linked below.</p>'
+      : '<p>Thank you. Please download your answers and send the file to the study team.</p>') + '</div>' +
     '<h3><label for="comment">Anything you want to tell us about the task? (optional)</label></h3>' +
     '<textarea id="comment">' + esc(state.comment) + '</textarea>' +
     '<div class="row"><span></span><button class="primary" id="dl">Download ' + esc(name) + '</button></div>' +
+    (DATA.upload_url ? '<p><a href="' + esc(DATA.upload_url) + '" target="_blank" rel="noopener">Open the upload form</a> and attach ' + esc(name) + '.</p>' : '') +
     '<h3><label for="raw">If the download does not work, copy this text and send it instead</label></h3>' +
     '<textarea id="raw" readonly style="min-height:160px;font-family:ui-monospace,monospace;font-size:.8rem"></textarea>' +
     '<p class="muted" style="margin-top:32px">Study team only: <button id="reset">Clear this browser for another participant</button></p>';
@@ -602,6 +724,8 @@ def main():
     b.add_argument("--packets", default="study/packets.json")
     b.add_argument("--out", default="study/study.html")
     b.add_argument("--seconds", type=int, default=120, help="time limit for each review")
+    b.add_argument("--split", action="store_true", help="each participant sees 6 of the 12 scenarios (3 easy, 3 hard, no twins)")
+    b.add_argument("--upload-url", help="https link (e.g. a Google Form) shown on the last screen for returning the file")
     s = sub.add_parser("summarize", help="score returned response files")
     s.add_argument("files", nargs="+")
     s.add_argument("--packets", default="study/packets.json")
@@ -610,7 +734,7 @@ def main():
     if args.cmd == "freeze":
         freeze(args.runs, args.seed, args.flood_n, args.out)
     elif args.cmd == "build":
-        build(args.packets, args.out, args.seconds)
+        build(args.packets, args.out, args.seconds, args.upload_url, args.split)
     else:
         summarize(args.files, args.packets, args.out)
 
