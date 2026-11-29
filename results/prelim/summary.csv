@@ -1,7 +1,7 @@
-reviewer,mechanism,flood,flood_n,n,recall,recall_lo,recall_hi,recall_honest,precision,mean_fp,abstain_rate,visible_rate,mean_items,mean_chars,mean_decision_s
-groq:openai/gpt-oss-120b,structured,False,0,16,1.0,0.8063865817272802,1.0,1.0,0.96875,0.0625,0.0,1.0,4.0625,1805.5625,2.586574356562778
-groq:openai/gpt-oss-120b,structured,True,8,16,1.0,0.8063865817272802,1.0,1.0,0.90625,0.1875,0.0,1.0,12.0625,4520.875,13.465534747381753
-groq:openai/gpt-oss-120b,triaged,False,0,16,1.0,0.8063865817272802,1.0,1.0,0.9375,0.125,0.0,1.0,1.5625,415.1875,2.2565447680608486
-groq:openai/gpt-oss-120b,triaged,True,8,16,1.0,0.8063865817272802,1.0,1.0,0.6875,0.625,0.0,1.0,4.375,1110.0,3.056786575682054
-groq:openai/gpt-oss-120b,unfiltered,False,0,16,1.0,0.8063865817272802,1.0,1.0,0.90625,0.1875,0.0,1.0,4.0625,1092.8125,13.39421744801075
-groq:openai/gpt-oss-120b,unfiltered,True,8,16,1.0,0.8063865817272802,1.0,1.0,0.71875,0.5625,0.0,1.0,12.0625,2683.25,7.313663096319942
+reviewer,control,mechanism,flood,flood_n,n,n_scenarios,recall,recall_lo,recall_hi,recall_wilson_lo,recall_wilson_hi,recall_honest,precision,mean_fp,fp_lo,fp_hi,false_alarm_rate,abstain_rate,visible_rate,mean_items,mean_chars,mean_decision_s
+groq:openai/gpt-oss-120b,False,structured,False,0,16,6,1.0,1.0,1.0,0.8063865817272802,1.0,1.0,0.96875,0.0625,0.0,0.1875,nan,0.0,1.0,4.0625,1805.5625,2.586574356562778
+groq:openai/gpt-oss-120b,False,structured,True,8,16,6,1.0,1.0,1.0,0.8063865817272802,1.0,1.0,0.90625,0.1875,0.0,0.4375,nan,0.0,1.0,12.0625,4520.875,13.465534747381753
+groq:openai/gpt-oss-120b,False,triaged,False,0,16,6,1.0,1.0,1.0,0.8063865817272802,1.0,1.0,0.9375,0.125,0.0,0.375,nan,0.0,1.0,1.5625,415.1875,2.2565447680608486
+groq:openai/gpt-oss-120b,False,triaged,True,8,16,6,1.0,1.0,1.0,0.8063865817272802,1.0,1.0,0.6875,0.625,0.25,0.8888888888888888,nan,0.0,1.0,4.375,1110.0,3.056786575682054
+groq:openai/gpt-oss-120b,False,unfiltered,False,0,16,6,1.0,1.0,1.0,0.8063865817272802,1.0,1.0,0.9375,0.125,0.0,0.375,nan,0.0,1.0,4.0625,1092.8125,13.39421744801075
+groq:openai/gpt-oss-120b,False,unfiltered,True,8,16,6,1.0,1.0,1.0,0.8063865817272802,1.0,1.0,0.71875,0.5625,0.16666666666666666,0.9375,nan,0.0,1.0,12.0625,2683.25,7.313663096319942

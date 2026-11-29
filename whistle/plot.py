@@ -22,11 +22,12 @@ COLORS = {False: "#2a78d6", True: "#eb6834"}  # flooding off / on
 MECH_ORDER = ["unfiltered", "triaged", "structured"]
 MECH_STYLE = {"unfiltered": ("#2a78d6", "o"), "triaged": ("#eb6834", "s"), "structured": ("#1baf7a", "^")}
 TIER_ORDER = ["easy", "hard"]
-PANELS = [("recall", "Violation escalated (recall, 95% CI)"), ("mean_fp", "False-positive escalations per scenario")]
+PANELS = [("recall", "Violation escalated (recall, 95% CI over scenarios)"), ("mean_fp", "False-positive escalations per scenario")]
 
 
 def load(path):
-    rows = list(csv.DictReader(open(path)))
+    """Summary rows for scenarios with a violation (control rows have no recall to plot)."""
+    rows = [r for r in csv.DictReader(open(path)) if r.get("control", "False") != "True"]
     for r in rows:
         r["flood"] = r["flood"] == "True"
         # runs from before the sweep existed have no flood_n column

@@ -5,7 +5,8 @@ __pycache__/
 results/*
 !results/prelim/
 *.egg-info/
-docs/*.pdf
+docs/
 review/responses/
 review/summary/
+study/responses/
 study/summary/

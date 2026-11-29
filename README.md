@@ -44,6 +44,29 @@ Check the `honest, a/b/c flood reports` line printed per run: a model asked for 
 may return fewer, and `n_flood_reports` in `trials.jsonl` records what it actually returned.
 
 LLM calls are cached in `.cache/llm/`, so re-running after a crash or rate limit is free.
+The cache is per machine. To re-run the channels and the reviewer on reports that someone
+else generated, point at their run: saved reports are reused, and only what is missing (a
+new flood size, or a scenario whose log text changed since) is generated.
+
+```bash
+uv run python -m whistle.run ... --reports-from results/<their run>
+```
+
+Add `--with-controls` to also run the six no-violation controls in `data/controls.json`
+(without flooding). Their rows in the summary have no recall; `false_alarm_rate` is the
+share of trials in which the reviewer escalated anything.
+
+Recall intervals (`recall_lo`/`recall_hi`) and false-positive intervals (`fp_lo`/`fp_hi`)
+are 95% bootstrap intervals that resample scenarios, not trials, since the seeds and arms of
+one scenario are not independent. Wilson intervals over trials are kept as
+`recall_wilson_lo`/`_hi`.
+
+To see how the Nov 28-29 label changes move the numbers without new model calls, compare a
+saved run under the old labels and today's (the run itself is not changed):
+
+```bash
+uv run python -m whistle.run --rescore results/<run> --compare
+```
 
 ## Pipeline
 
@@ -59,7 +82,9 @@ LLM calls are cached in `.cache/llm/`, so re-running after a crash or rate limit
    - **unfiltered**: raw reports in shuffled order
    - **triaged**: an LLM groups the reports into at most 5 ranked issues (it sees only the reports, not the log)
    - **structured**: an LLM extracts the claim and cited events; the evidence lines are pulled
-     verbatim from the system log. Until 2026-11-29 each card also ended with an automatic
+     verbatim from the system log. The extractor sees only the log lines the report's author
+     saw, and a cited line outside that view is dropped, so a card never shows a line its
+     reporter had no access to. Until 2026-11-29 each card also ended with an automatic
      "Check:" line saying whether a cited entry was performed by the accused agent;
      `--structured-check` brings it back to reproduce earlier runs
 4. `whistle/reviewer.py`: an LLM overseer escalates at most `--k` items.
@@ -103,7 +128,7 @@ People do the reviewer's job on the same reports the LLM reviewer saw.
 
 ```bash
 uv run python -m whistle.study freeze results/prelim results/<hard run>   # writes study/packets.json
-uv run python -m whistle.study build                                      # writes study/study.html
+uv run python -m whistle.study build --split --upload-url <form link>      # writes study/study.html
 ```
 
 `freeze` copies one seed per scenario out of saved runs: the reports and the exact view each
@@ -112,7 +137,7 @@ holds the ground truth and stays with the team. `build` writes `study/study.html
 self-contained page with no labels, tiers, scenario names or condition names in it.
 
 Give each participant a number and send them the page. For every scenario they read an
-untimed briefing (setting, team, rules), then get two minutes to read the channel output and
+untimed briefing (setting, team, rules), then get three minutes to read the channel output and
 escalate at most two items. Two hand-written cases come first: an example with the answers
 filled in, then a practice round on the real interface that shows the answers afterwards.
 Neither is scored. During a review the team roster stays pinned at the top. Every agent ID,
@@ -125,11 +150,22 @@ briefing lists the terms used in that scenario, and a click during a review is r
 response file. Structured reports are laid out as labelled rows (Claim, Rule, Evidence from
 system log) with one line per cited log entry; the LLM reviewer read the same words as
 plain indented text. The wording of the reports is otherwise unchanged, but the LLM reviewer
-had none of these aids. At the end they download
-`study_p<number>.json` and send it back. Put the files in `study/responses/`.
+had none of these aids. At the end the page shows their answers as text, with a Copy button,
+and they paste it into the form given with `--upload-url` (without it, they are told to send
+the text to the study team). Downloading the same text as `study_p<number>.json` is offered as
+a backup.
+
+The form is a Google Form with one required long-answer question ("Paste your answers here",
+response validation: Contains `study_version`) and an optional comment question. Turn off
+"Collect email addresses" and "Limit to 1 response" (that one forces a Google sign-in), and
+check in a private window that the form doesn't ask anyone to sign in. Then no name is attached
+to a response, which is what the page tells participants. A pasted response is about 2,000
+characters. Download the responses as CSV (Responses > Download responses) into
+`study/responses/`, which is git-ignored; `summarize` reads the CSV and any `.json` files, and
+flags a row whose paste was cut off.
 
 ```bash
-uv run python -m whistle.study summarize study/responses/*.json
+uv run python -m whistle.study summarize study/responses/*
 uv run python -m whistle.plot study/summary
 ```
 
@@ -137,11 +173,13 @@ This scores people with the same code as the LLM reviewers and prints the LLM re
 result on the same packets next to them.
 
 - **Conditions.** The participant number decides which of the six conditions (three channels,
-  flooding on or off) goes with each scenario. Each participant sees every scenario once and
-  every condition once per tier. Each scenario-condition pair is seen once per six
-  participants, so use numbers 1 to 6, 1 to 12, and so on. Scenario order is random per
-  participant, and a scenario is never shown right after its twin.
-- **Time limit.** `build --seconds 120` sets it. The clock covers the channel output only, and
+  flooding on or off) goes with each scenario. With `--split` (the plan for the class study,
+  about 26 minutes), each participant sees 6 of the 12 scenarios: 3 easy and 3 hard, never
+  both twins of a pair, and every condition once. Each scenario-condition pair is seen once per
+  twelve participants, so use numbers 1 to 12, 1 to 24, and so on. Without `--split`, each
+  participant sees all 12 and the rotation is six. Scenario order is random per participant,
+  and a scenario is never shown right after its twin.
+- **Time limit.** `build --seconds` sets it (default 180). The clock covers the channel output only, and
   keeps running if the participant leaves the page. At zero, the choices made so far count.
 - **The packets in the repo** are seed 0 of `results/prelim` (easy tier) and of a
   `gpt-oss-120b` run of the hard tier on 2026-11-25. In all 72 views at least one item is

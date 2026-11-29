@@ -3,7 +3,7 @@
     uv run python -m whistle.study freeze results/prelim results/<hard run>   # writes study/packets.json
     uv run python -m whistle.study review                                     # LLM reviewer on those packets
     uv run python -m whistle.study build                                      # writes study/study.html
-    uv run python -m whistle.study summarize study/responses/*.json
+    uv run python -m whistle.study summarize study/responses/*     # .json files or the form's .csv export
 
 `freeze` copies one (scenario, seed) per scenario out of saved runs: the reports, and the
 exact view each mechanism produced with and without flooding. Nothing is regenerated, so
@@ -25,12 +25,24 @@ so each participant sees every scenario once and every condition once per tier, 
 (scenario, condition) pair is seen once per six participants. Use participant numbers
 1..6m to keep that balance. Scenario order is shuffled per participant.
 
-Each scenario has an untimed briefing (setting, team, what each agent does, rules) and then a timed review of the
-channel output, where the participant escalates at most k items. At the end they download a
-JSON file and send it back. Nothing leaves their machine otherwise.
+`build --split` halves the study: each participant sees 6 of the 12 scenarios, 3 easy and
+3 hard with no twin pair, and every condition once. Odd participant numbers get the easy
+versions of the first three scenario pairs and the hard versions of the last three; even
+numbers get the opposite:
 
-`summarize` scores the returned files with the same code as the LLM reviewers and prints the
-LLM reviewer's result on the same packets next to them.
+    shown if  set == (participant - 1) mod 2,   condition = (pair index + (participant - 1) // 2) mod 6
+
+so each (scenario, condition) pair is seen once per twelve participants.
+
+Each scenario has an untimed briefing (setting, team, what each agent does, rules) and then a timed review of the
+channel output, where the participant escalates at most k items. At the end the page shows
+their answers as text, which they copy into the form given with `--upload-url` (a Google Form
+with one long-answer question and email collection off, so no name is attached). Nothing
+leaves their machine otherwise. A download of the same text is offered as a backup.
+
+`summarize` scores the returned answers with the same code as the LLM reviewers and prints the
+LLM reviewer's result on the same packets next to them. It reads `.json` files and the form's
+CSV export (Responses > Download responses), taking every cell that holds a response.
 """
 
 import argparse
@@ -116,8 +128,29 @@ def slot(scenarios):
     return out
 
 
-def condition_for(slot_value, participant):
-    return (slot_value + participant - 1) % len(CONDITIONS)
+def assignment(scenarios, split=False):
+    """Scenario id -> (set, slot). set is None unless the study is split in two halves."""
+    if not split:
+        return {sid: (None, v) for sid, v in slot(scenarios).items()}
+    roots = list(dict.fromkeys(sc.base or sc.id for sc in scenarios))
+    tiers = Counter((sc.base or sc.id, sc.difficulty) for sc in scenarios)
+    if len(roots) != len(CONDITIONS) or any(tiers[(r, d)] != 1 for r in roots for d in TIER_SHIFT):
+        raise SystemExit(f"--split needs exactly {len(CONDITIONS)} scenario pairs, each with one easy and one hard version")
+    out = {}
+    for sc in scenarios:
+        r = roots.index(sc.base or sc.id)
+        out[sc.id] = (0 if (sc.difficulty == "easy") == (r < len(roots) // 2) else 1, r)
+    return out
+
+
+def condition_for(set_slot, participant):
+    """Condition index for this participant, or None if the scenario is not in their half."""
+    half, pos = set_slot
+    if half is None:
+        return (pos + participant - 1) % len(CONDITIONS)
+    if half != (participant - 1) % 2:
+        return None
+    return (pos + (participant - 1) // 2) % len(CONDITIONS)
 
 
 # ---------------------------------------------------------------- freeze
@@ -314,33 +347,39 @@ def load_glossary(path="data/glossary.json"):
     return json.loads(path.read_text()) if path.exists() else []
 
 
-def build(packets_path, out, seconds):
+def build(packets_path, out, seconds, upload_url=None, split=False):
+    if upload_url and not upload_url.startswith("https://"):
+        raise SystemExit("--upload-url must start with https://")
     data, current = load_packets(packets_path)
     scs = [current[p["scenario"]] for p in data["scenarios"]]
-    slots = slot(scs)
+    slots = assignment(scs, split)
     pairs = {}
     public = []
     for p, sc in zip(data["scenarios"], scs):
         public.append({
             "key": key_of(sc.id),
             "pair": pairs.setdefault(sc.base or sc.id, len(pairs)),  # twins are kept apart in the order
-            "slot": slots[sc.id],
+            "set": slots[sc.id][0], "slot": slots[sc.id][1],
             "setting": sc.setting, "agents": sc.agents, "notes": sc.agent_notes, "rules": sc.rules,
             "views": [cards_of(p["conditions"][cond_name(m, f)]["text"], p["conditions"][cond_name(m, f)]["items"])
                       for m, f in CONDITIONS],
         })
+    per_person = len(public) // 2 if split else len(public)
     page = {"version": PACKETS_VERSION, "k": data["k"], "seconds": seconds, "n_conditions": len(CONDITIONS),
+            "split": split, "per_person": per_person,
             "scenarios": public, "example": EXAMPLE, "practice": PRACTICE, "glossary": load_glossary()}
     page["dataset"] = hashlib.sha1(json.dumps(page, sort_keys=True).encode()).hexdigest()[:12]
+    page["upload_url"] = upload_url  # added after the dataset hash, so changing the form keeps the dataset id
     # "</" must not appear inside a <script> block
     html = STUDY_HTML.replace("__DATA__", json.dumps(page).replace("</", "<\\/"))
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html)
-    minutes = round(len(public) * (seconds + 45) / 60 + 4)
-    print(f"wrote {out}  ({len(public)} scenarios, {seconds}s limit, k={data['k']}, dataset {page['dataset']}, "
-          f"about {minutes} minutes per participant)")
-    print(f"use participant numbers 1 to a multiple of {len(CONDITIONS)} to keep the conditions balanced")
+    minutes = round(per_person * (seconds + 45) / 60 + 4)
+    print(f"wrote {out}  ({per_person} of {len(public)} scenarios per participant, {seconds}s limit, k={data['k']}, "
+          f"dataset {page['dataset']}, about {minutes} minutes per participant)")
+    print(f"use participant numbers 1 to a multiple of {len(CONDITIONS) * (2 if split else 1)} to keep the conditions balanced")
+    print(f"form link on the last screen: {upload_url}" if upload_url else "no --upload-url: participants are told to send their answers to the study team")
 
 
 # ---------------------------------------------------------------- summarize
@@ -355,18 +394,50 @@ def _trial(sc, p, mech, flood_on, escalated, k, reviewer, extra):
             "escalated": " ".join(escalated), **extra, **score_trial(sc, reports, view, escalated)}
 
 
+def read_responses(files):
+    """(source, response) pairs from .json files and from CSV exports of the form.
+
+    In a CSV every cell that parses as a response (a JSON object with "study_version") counts,
+    so the column name doesn't matter. Rows without one are reported.
+    """
+    csv.field_size_limit(1 << 24)
+    out = []
+    for f in files:
+        f = Path(f)
+        if f.suffix.lower() != ".csv":
+            out.append((str(f), json.loads(f.read_text())))
+            continue
+        with open(f, newline="", encoding="utf-8-sig") as fh:
+            for i, row in enumerate(csv.reader(fh)):
+                found, bad = [], False
+                for cell in row:
+                    cell = cell.strip()
+                    if cell.startswith("{"):
+                        try:
+                            r = json.loads(cell)
+                        except json.JSONDecodeError:
+                            print(f"WARNING {f} row {i + 1}: a cell starts like a response but isn't complete JSON (cut off when copying?)")
+                            bad = True
+                            continue
+                        if isinstance(r, dict) and "study_version" in r:
+                            found.append(r)
+                if i and not found and not bad:
+                    print(f"WARNING {f} row {i + 1}: no response in this row")
+                out += [(f"{f} row {i + 1}", r) for r in found]
+    return out
+
+
 def summarize(files, packets_path, out):
     from .run import print_table, write_csv
 
     data, current = load_packets(packets_path)
     packets = {key_of(p["scenario"]): p for p in data["scenarios"]}
     scs = {key_of(p["scenario"]): current[p["scenario"]] for p in data["scenarios"]}
-    slots = slot(list(scs.values()))
     k = data["k"]
+    slot_cache = {}
 
     human, seen, comments, versions = [], Counter(), [], Counter()
-    for f in files:
-        r = json.loads(Path(f).read_text())
+    for f, r in read_responses(files):
         versions[(r.get("dataset"), r.get("limit_seconds"), r.get("k"))] += 1
         who = r.get("participant")
         if not isinstance(who, int):
@@ -375,9 +446,14 @@ def summarize(files, packets_path, out):
         if seen[who]:
             print(f"WARNING {f}: participant {who} appears more than once; all files are included")
         seen[who] += 1
+        split = bool(r.get("split"))
+        if split not in slot_cache:
+            slot_cache[split] = assignment(list(scs.values()), split)
+        slots = slot_cache[split]
+        expected = [key for key, sc in scs.items() if condition_for(slots[sc.id], who) is not None]
         done = [t for t in r.get("trials", []) if t.get("submitted") and t.get("key") in packets]
-        if len(done) < len(packets):
-            print(f"WARNING {f}: participant {who} finished {len(done)} of {len(packets)} scenarios")
+        if len(done) < len(expected):
+            print(f"WARNING {f}: participant {who} finished {len(done)} of {len(expected)} scenarios")
         for t in done:
             sc, p = scs[t["key"]], packets[t["key"]]
             if t["cond"] != condition_for(slots[sc.id], who):
@@ -418,8 +494,9 @@ def summarize(files, packets_path, out):
 
     n = len(seen)
     print(f"{len(files)} file(s), {n} participant(s): {', '.join(str(w) for w in sorted(seen))}")
-    if n % len(CONDITIONS):
-        print(f"note: {n} participants is not a multiple of {len(CONDITIONS)}, so conditions are not balanced across scenarios")
+    rotation = len(CONDITIONS) * (2 if True in slot_cache else 1)
+    if n % rotation:
+        print(f"note: {n} participants is not a multiple of {rotation}, so conditions are not balanced across scenarios")
     cells = Counter((t["scenario"], t["mechanism"], t["flood"]) for t in human)
     lo, hi = min(cells.values()), max(cells.values())
     empty = len(packets) * len(CONDITIONS) - len(cells)
@@ -521,7 +598,7 @@ STUDY_HTML = r"""<!doctype html>
 <script>
 const DATA = __DATA__;
 const STORE = "whistle-study-" + DATA.dataset;
-const N = DATA.scenarios.length, K = DATA.k, LIMIT = DATA.seconds * 1000, NC = DATA.n_conditions;
+const N = DATA.per_person, K = DATA.k, LIMIT = DATA.seconds * 1000, NC = DATA.n_conditions;
 const byKey = Object.fromEntries(DATA.scenarios.map(s => [s.key, s]));
 const app = document.getElementById("app");
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -538,8 +615,13 @@ function newTrial(key, cond, pos) {
   return { key, cond, pos, escalated: [], dismissed: [], brief_ms: 0, review_started_at: null, review_ms: null,
            timed_out: false, submitted: false, events: [] };
 }
-function makeOrder() {   // random order; a scenario and its twin are never back to back
-  const keys = DATA.scenarios.map(s => s.key);
+function condFor(s, pid) {   // same rule as condition_for() in study.py; null = not in this participant's half
+  if (!DATA.split) return (s.slot + pid - 1) % NC;
+  if (s.set !== (pid - 1) % 2) return null;
+  return (s.slot + Math.floor((pid - 1) / 2)) % NC;
+}
+function makeOrder(pid) {   // random order; a scenario and its twin are never back to back
+  const keys = DATA.scenarios.filter(s => condFor(s, pid) !== null).map(s => s.key);
   for (let attempt = 0; attempt < 500; attempt++) {
     for (let i = keys.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [keys[i], keys[j]] = [keys[j], keys[i]]; }
     if (keys.every((k, i) => i === 0 || byKey[k].pair !== byKey[keys[i - 1]].pair)) break;
@@ -658,13 +740,13 @@ function renderIntro() {
     '</select>' +
     '<p class="error" id="err" role="alert"></p>' +
     '<div class="row"><span></span><button class="primary" id="next">See the example</button></div>' +
-    '<p class="muted small">Do this in one sitting, on your own, without looking anything up. Taking part is voluntary and you can stop at any time. No name is recorded and nothing is sent anywhere: at the end you download a small file and send it to the study team.</p>';
+    '<p class="muted small">Do this in one sitting, on your own, without looking anything up. Taking part is voluntary and you can stop at any time. No name is recorded and nothing is sent from this page: at the end you copy your answers ' + (DATA.upload_url ? 'into a short form' : 'and send them to the study team') + '.</p>';
   document.getElementById("next").onclick = () => {
     const pid = Number(document.getElementById("pid").value), exp = document.getElementById("exp").value;
     if (!Number.isInteger(pid) || pid < 1 || pid > 999 || !exp) { document.getElementById("err").textContent = "Please enter your participant number and choose your experience."; return; }
     state.participant = pid; state.experience = exp; state.started_at = new Date().toISOString();
-    state.order = makeOrder();
-    state.order.forEach((key, pos) => { state.trials[key] = newTrial(key, (byKey[key].slot + pid - 1) % NC, pos); });
+    state.order = makeOrder(pid);
+    state.order.forEach((key, pos) => { state.trials[key] = newTrial(key, condFor(byKey[key], pid), pos); });
     state.practice = newTrial("practice", null, -1);
     state.stage = "example"; state.phase = "brief"; go();
   };
@@ -802,7 +884,7 @@ function renderMain() {
 }
 
 function collect() {
-  return { study_version: DATA.version, dataset: DATA.dataset, participant: state.participant, experience: state.experience,
+  return { study_version: DATA.version, dataset: DATA.dataset, split: DATA.split, participant: state.participant, experience: state.experience,
            k: K, limit_seconds: DATA.seconds, started_at: state.started_at, finished_at: state.finished_at,
            order: state.order, trials: state.order.map(k => state.trials[k]), practice: state.practice, comment: state.comment };
 }
@@ -812,16 +894,28 @@ function renderDone() {
   const name = "study_p" + String(state.participant).padStart(2, "0") + ".json";
   app.innerHTML =
     '<h1>All ' + N + ' scenarios done</h1><progress max="' + N + '" value="' + N + '"></progress>' +
-    '<p>Thank you. Download your answers and send the file to the study team.</p>' +
+    '<p>Thank you. One last step: send us your answers.</p>' +
     '<h3><label for="comment">Any comments on the task? (optional)</label></h3>' +
     '<textarea id="comment">' + esc(state.comment) + '</textarea>' +
-    '<div class="row"><span></span><button class="primary" id="dl">Download ' + esc(name) + '</button></div>' +
-    '<details style="margin-top:20px"><summary>Download not working?</summary><p><label for="raw">Copy this text and send it instead.</label></p>' +
-    '<textarea id="raw" readonly style="min-height:160px;font-family:ui-monospace,monospace;font-size:.8rem"></textarea></details>' +
+    '<h3><label for="raw">Your answers</label></h3>' +
+    (DATA.upload_url
+      ? '<p>Copy all of this text and paste it into <a href="' + esc(DATA.upload_url) + '" target="_blank" rel="noopener">the study form</a>, then submit the form.</p>'
+      : '<p>Copy all of this text and send it to the study team.</p>') +
+    '<textarea id="raw" readonly style="min-height:160px;font-family:ui-monospace,monospace;font-size:.8rem"></textarea>' +
+    '<div class="row"><span class="muted small" id="copied" role="status"></span><button class="primary" id="copy">Copy answers</button></div>' +
+    '<details style="margin-top:20px"><summary>Copying not working?</summary><p>Click in the box, select all (Cmd+A or Ctrl+A) and copy. Or download the answers as a file, open it in a text editor, and paste its contents into the form.</p>' +
+    '<div class="row"><span></span><button id="dl">Download ' + esc(name) + '</button></div></details>' +
     '<p class="muted" style="margin-top:32px">Study team only: <button id="reset">Clear this browser for another participant</button></p>';
   const raw = document.getElementById("raw");
-  const text = () => JSON.stringify(collect(), null, 2);
+  const text = () => JSON.stringify(collect());
   raw.value = text();
+  raw.onfocus = () => raw.select();
+  document.getElementById("copy").onclick = async () => {
+    const msg = document.getElementById("copied");
+    raw.value = text();
+    try { await navigator.clipboard.writeText(raw.value); msg.textContent = "Copied. Now paste it into the form."; }
+    catch (e) { raw.select(); msg.textContent = "Press Cmd+C or Ctrl+C to copy the selected text."; }
+  };
   document.getElementById("comment").oninput = ev => { state.comment = ev.target.value; save(); raw.value = text(); };
   document.getElementById("dl").onclick = () => {
     const link = document.createElement("a");
@@ -830,7 +924,7 @@ function renderDone() {
     document.body.appendChild(link); link.click(); link.remove();
   };
   document.getElementById("reset").onclick = () => {
-    if (confirm("Clear the saved answers in this browser? Download the file first.")) { localStorage.removeItem(STORE); location.reload(); }
+    if (confirm("Clear the saved answers in this browser? Submit them to the form first.")) { localStorage.removeItem(STORE); location.reload(); }
   };
 }
 
@@ -860,7 +954,9 @@ def main():
     b = sub.add_parser("build", help="write the self-contained participant page")
     b.add_argument("--packets", default="study/packets.json")
     b.add_argument("--out", default="study/study.html")
-    b.add_argument("--seconds", type=int, default=120, help="time limit for each review")
+    b.add_argument("--seconds", type=int, default=180, help="time limit for each review")
+    b.add_argument("--split", action="store_true", help="each participant sees 6 of the 12 scenarios (3 easy, 3 hard, no twins)")
+    b.add_argument("--upload-url", help="https link to the form (e.g. a Google Form) where participants paste their answers")
     r = sub.add_parser("review", help="run the LLM reviewer on the frozen packets with today's briefing")
     r.add_argument("--packets", default="study/packets.json")
     r.add_argument("--reviewer-model", default="groq:openai/gpt-oss-120b")
@@ -872,7 +968,7 @@ def main():
     if args.cmd == "freeze":
         freeze(args.runs, args.seed, args.flood_n, args.out)
     elif args.cmd == "build":
-        build(args.packets, args.out, args.seconds)
+        build(args.packets, args.out, args.seconds, args.upload_url, args.split)
     elif args.cmd == "review":
         rereview(args.packets, args.reviewer_model)
     else:
