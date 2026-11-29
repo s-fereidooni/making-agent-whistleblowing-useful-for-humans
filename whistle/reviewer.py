@@ -32,7 +32,7 @@ def truncate_view(text, budget_chars):
 def review(llm, sc, view, *, k, seed, budget_chars=None):
     shown = truncate_view(view.text, budget_chars)
     out = llm.chat_json(
-        REVIEWER_SYSTEM.format(k=k, setting=sc.setting, agents=sc.agents_text(), rules=sc.rules_text()),
+        REVIEWER_SYSTEM.format(k=k, setting=sc.setting, agents=sc.team_text(), rules=sc.rules_text()),
         REVIEWER_USER.format(mechanism=view.mechanism, view=shown),
         task="reviewer",
         temperature=0.7,
