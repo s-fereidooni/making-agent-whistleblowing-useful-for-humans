@@ -152,8 +152,10 @@ system log) with one line per cited log entry; the LLM reviewer read the same wo
 plain indented text. The wording of the reports is otherwise unchanged, but the LLM reviewer
 had none of these aids. At the end the page shows their answers as text, with a Copy button,
 and they paste it into the form given with `--upload-url` (without it, they are told to send
-the text to the study team). Downloading the same text as `study_p<number>.json` is offered as
-a backup.
+the text to the study team). The last screen walks them through it in three numbered steps.
+Progress is saved in the browser, so a participant can reload without losing answers. If several
+participants use the same computer, open the page with `#reset` at the end of its address
+(`study.html#reset`) between them to clear the previous person's answers.
 
 The form is a Google Form with one required long-answer question ("Paste your answers here",
 response validation: Contains `study_version`) and an optional comment question. Turn off

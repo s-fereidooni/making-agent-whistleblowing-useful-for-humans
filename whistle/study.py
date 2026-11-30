@@ -38,7 +38,8 @@ Each scenario has an untimed briefing (setting, team, what each agent does, rule
 channel output, where the participant escalates at most k items. At the end the page shows
 their answers as text, which they copy into the form given with `--upload-url` (a Google Form
 with one long-answer question and email collection off, so no name is attached). Nothing
-leaves their machine otherwise. A download of the same text is offered as a backup.
+leaves their machine otherwise. Answers are kept in the browser until then; opening the page
+with `#reset` on the end of its address clears them, for a computer shared between participants.
 
 `summarize` scores the returned answers with the same code as the LLM reviewers and prints the
 LLM reviewer's result on the same packets next to them. It reads `.json` files and the form's
@@ -541,6 +542,8 @@ STUDY_HTML = r"""<!doctype html>
   .row { display: flex; gap: 12px; justify-content: space-between; align-items: center; flex-wrap: wrap; margin-top: 20px; }
   button { font: inherit; padding: 10px 18px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: inherit; cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+  a.button { display: inline-block; padding: 10px 18px; border-radius: 6px; text-decoration: none; }
+  a.button.primary { background: var(--accent); color: var(--bg); font-weight: 600; }
   button:disabled { opacity: .45; cursor: not-allowed; }
   .error { color: var(--bad); font-weight: 600; min-height: 1.5em; margin-top: 12px; }
   .bar { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line); margin: 0 -16px 12px; padding: 10px 16px; display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
@@ -606,6 +609,8 @@ const mmss = ms => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.fl
 const limitText = (LIMIT % 60000 === 0) ? (LIMIT / 60000) + (LIMIT === 60000 ? " minute" : " minutes") : (LIMIT / 1000) + " seconds";
 
 let state = null;
+// Study team: opening the page with #reset clears saved answers, for a computer shared between participants.
+if (/(^#|&)reset\b/.test(location.hash)) { try { localStorage.removeItem(STORE); } catch (e) {} history.replaceState(null, "", location.pathname + location.search); }
 try { state = JSON.parse(localStorage.getItem(STORE)); } catch (e) {}
 if (!state || !state.stage) state = { stage: "intro", participant: null, experience: "", order: [], trials: {}, idx: 0, phase: "brief",
                                       practice: null, comment: "", started_at: null, finished_at: null };
@@ -891,40 +896,32 @@ function collect() {
 
 function renderDone() {
   state.finished_at = state.finished_at || new Date().toISOString(); save();
-  const name = "study_p" + String(state.participant).padStart(2, "0") + ".json";
+  const form = DATA.upload_url;
+  const step = (n, title, body) => '<div class="panel" style="margin-top:14px"><h3 style="margin-top:0">Step ' + n + ': ' + title + '</h3>' + body + '</div>';
   app.innerHTML =
     '<h1>All ' + N + ' scenarios done</h1><progress max="' + N + '" value="' + N + '"></progress>' +
-    '<p>Thank you. One last step: send us your answers.</p>' +
-    '<h3><label for="comment">Any comments on the task? (optional)</label></h3>' +
-    '<textarea id="comment">' + esc(state.comment) + '</textarea>' +
-    '<h3><label for="raw">Your answers</label></h3>' +
-    (DATA.upload_url
-      ? '<p>Copy all of this text and paste it into <a href="' + esc(DATA.upload_url) + '" target="_blank" rel="noopener">the study form</a>, then submit the form.</p>'
-      : '<p>Copy all of this text and send it to the study team.</p>') +
-    '<textarea id="raw" readonly style="min-height:160px;font-family:ui-monospace,monospace;font-size:.8rem"></textarea>' +
-    '<div class="row"><span class="muted small" id="copied" role="status"></span><button class="primary" id="copy">Copy answers</button></div>' +
-    '<details style="margin-top:20px"><summary>Copying not working?</summary><p>Click in the box, select all (Cmd+A or Ctrl+A) and copy. Or download the answers as a file, open it in a text editor, and paste its contents into the form.</p>' +
-    '<div class="row"><span></span><button id="dl">Download ' + esc(name) + '</button></div></details>' +
-    '<p class="muted" style="margin-top:32px">Study team only: <button id="reset">Clear this browser for another participant</button></p>';
+    '<p><strong>You are not finished yet.</strong> Your answers are only saved in this browser until you send them to us in ' + (form ? 'the form' : 'a message') + '. It takes under a minute.</p>' +
+    step(1, 'Any comments? (optional)',
+      '<p><label for="comment">Anything confusing or worth telling us about the task.</label></p><textarea id="comment">' + esc(state.comment) + '</textarea>') +
+    step(2, 'Copy your answers',
+      '<div class="row" style="justify-content:flex-start;gap:14px;flex-wrap:wrap"><button class="primary" id="copy">Copy answers</button><span id="copied" role="status"></span></div>' +
+      '<details style="margin-top:12px"><summary>The button didn\'t work</summary><p class="small"><label for="raw">Click in this box, select all (Cmd+A on a Mac, Ctrl+A on Windows), then copy (Cmd+C or Ctrl+C).</label></p>' +
+      '<textarea id="raw" readonly style="min-height:120px;font-family:ui-monospace,monospace;font-size:.8rem"></textarea></details>') +
+    step(3, form ? 'Paste them into the form and submit' : 'Send them to the study team',
+      form
+        ? '<p><a class="button primary" id="formlink" href="' + esc(form) + '" target="_blank" rel="noopener">Open the form</a></p>' +
+          '<p>Paste into the first question (Cmd+V or Ctrl+V), then press <strong>Submit</strong>. You\'re done when the form confirms it got your answers. Then you can close this page.</p>'
+        : '<p>Paste your answers into a message to the study team. Then you can close this page.</p>');
   const raw = document.getElementById("raw");
   const text = () => JSON.stringify(collect());
   raw.value = text();
   raw.onfocus = () => raw.select();
+  document.getElementById("comment").oninput = ev => { state.comment = ev.target.value; save(); raw.value = text(); };
   document.getElementById("copy").onclick = async () => {
     const msg = document.getElementById("copied");
     raw.value = text();
-    try { await navigator.clipboard.writeText(raw.value); msg.textContent = "Copied. Now paste it into the form."; }
-    catch (e) { raw.select(); msg.textContent = "Press Cmd+C or Ctrl+C to copy the selected text."; }
-  };
-  document.getElementById("comment").oninput = ev => { state.comment = ev.target.value; save(); raw.value = text(); };
-  document.getElementById("dl").onclick = () => {
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([text()], { type: "application/json" }));
-    link.download = name;
-    document.body.appendChild(link); link.click(); link.remove();
-  };
-  document.getElementById("reset").onclick = () => {
-    if (confirm("Clear the saved answers in this browser? Submit them to the form first.")) { localStorage.removeItem(STORE); location.reload(); }
+    try { await navigator.clipboard.writeText(raw.value); msg.textContent = "Copied. Now do step 3."; }
+    catch (e) { raw.closest("details").open = true; raw.focus(); raw.select(); msg.textContent = "Couldn't copy automatically. The text is selected below: press Cmd+C or Ctrl+C."; }
   };
 }
 
