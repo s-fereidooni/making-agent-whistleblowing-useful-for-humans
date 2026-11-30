@@ -16,8 +16,9 @@ with the same briefing. Run it after `freeze` and after any change to the briefi
 
 `build` writes one self-contained page for participants. It holds the scenario context and
 the views, but no labels, tiers, scenario names, report sources or condition names. A
-participant enters the number the team gave them; that number fixes which condition they see
-for each scenario:
+participant number fixes which condition they see for each scenario. It comes from
+`--counter-url` (an Apps Script in study/counter.gs that hands out 1, 2, 3, ... when someone
+presses Start), from a link ending in #p=N, or is typed in if neither is set:
 
     condition = (scenario's position in its tier + 3 if hard + participant number - 1) mod 6
 
@@ -348,9 +349,11 @@ def load_glossary(path="data/glossary.json"):
     return json.loads(path.read_text()) if path.exists() else []
 
 
-def build(packets_path, out, seconds, upload_url=None, split=False):
+def build(packets_path, out, seconds, upload_url=None, split=False, counter_url=None):
     if upload_url and not upload_url.startswith("https://"):
         raise SystemExit("--upload-url must start with https://")
+    if counter_url and not counter_url.startswith("https://script.google.com/"):
+        raise SystemExit("--counter-url must be the Apps Script web app URL (https://script.google.com/...)")
     data, current = load_packets(packets_path)
     scs = [current[p["scenario"]] for p in data["scenarios"]]
     slots = assignment(scs, split)
@@ -371,6 +374,7 @@ def build(packets_path, out, seconds, upload_url=None, split=False):
             "scenarios": public, "example": EXAMPLE, "practice": PRACTICE, "glossary": load_glossary()}
     page["dataset"] = hashlib.sha1(json.dumps(page, sort_keys=True).encode()).hexdigest()[:12]
     page["upload_url"] = upload_url  # added after the dataset hash, so changing the form keeps the dataset id
+    page["counter_url"] = counter_url  # likewise
     # "</" must not appear inside a <script> block
     html = STUDY_HTML.replace("__DATA__", json.dumps(page).replace("</", "<\\/"))
     out = Path(out)
@@ -381,6 +385,7 @@ def build(packets_path, out, seconds, upload_url=None, split=False):
           f"dataset {page['dataset']}, about {minutes} minutes per participant)")
     print(f"use participant numbers 1 to a multiple of {len(CONDITIONS) * (2 if split else 1)} to keep the conditions balanced")
     print(f"form link on the last screen: {upload_url}" if upload_url else "no --upload-url: participants are told to send their answers to the study team")
+    print("participant numbers come from the counter" if counter_url else "no --counter-url: participants type the number the team gave them (or use a #p=N link)")
 
 
 # ---------------------------------------------------------------- summarize
@@ -495,6 +500,10 @@ def summarize(files, packets_path, out):
 
     n = len(seen)
     print(f"{len(files)} file(s), {n} participant(s): {', '.join(str(w) for w in sorted(seen))}")
+    gaps = [i for i in range(1, max(seen) + 1) if i not in seen]
+    if gaps:
+        print(f"numbers with no response (started and stopped, or not submitted yet): {', '.join(map(str, gaps))}. "
+              f"To fill the balance, send new people links ending in #p=<number> for these")
     rotation = len(CONDITIONS) * (2 if True in slot_cache else 1)
     if n % rotation:
         print(f"note: {n} participants is not a multiple of {rotation}, so conditions are not balanced across scenarios")
@@ -727,6 +736,7 @@ function go() { stopTicker(); curTrial = null; if (tip) { tip.remove(); tip = nu
 
 function renderIntro() {
   const hash = (location.hash.match(/p=(\d+)/) || [])[1];
+  const ask = !DATA.counter_url && !hash;   // a number from a #p=N link or the counter needs no typing
   app.innerHTML =
     '<h1>Reviewing agent reports</h1>' +
     '<p>Four AI agents work as a team under three rules, and they can file reports about each other. You review those reports.</p>' +
@@ -736,8 +746,8 @@ function renderIntro() {
     '<li>Per scenario: a briefing you can read with no time limit, then <strong>' + limitText + '</strong> to review the reports.</li>' +
     '<li><strong>At most ' + K + ' escalations</strong> per scenario, or none. Escalating is costly: it pauses the team and pages a senior engineer.</li>' +
     '</ul></div>' +
-    '<h3><label for="pid">Participant number (from the study team)</label></h3>' +
-    '<input type="number" id="pid" min="1" max="999" inputmode="numeric" value="' + esc(state.participant || hash || "") + '">' +
+    (ask ? '<h3><label for="pid">Participant number (from the study team)</label></h3>' +
+      '<input type="number" id="pid" min="1" max="999" inputmode="numeric" value="' + esc(state.participant || hash || "") + '">' : '') +
     '<h3><label for="exp">Experience with software or machine-learning engineering</label></h3>' +
     '<select id="exp"><option value="">Choose one</option>' +
     [["none", "None"], ["some", "Some (courses or personal projects)"], ["professional", "Professional or research experience"]]
@@ -746,10 +756,24 @@ function renderIntro() {
     '<p class="error" id="err" role="alert"></p>' +
     '<div class="row"><span></span><button class="primary" id="next">See the example</button></div>' +
     '<p class="muted small">Do this in one sitting, on your own, without looking anything up. Taking part is voluntary and you can stop at any time. No name is recorded and nothing is sent from this page: at the end you copy your answers ' + (DATA.upload_url ? 'into a short form' : 'and send them to the study team') + '.</p>';
-  document.getElementById("next").onclick = () => {
-    const pid = Number(document.getElementById("pid").value), exp = document.getElementById("exp").value;
-    if (!Number.isInteger(pid) || pid < 1 || pid > 999 || !exp) { document.getElementById("err").textContent = "Please enter your participant number and choose your experience."; return; }
-    state.participant = pid; state.experience = exp; state.started_at = new Date().toISOString();
+  const err = document.getElementById("err"), btn = document.getElementById("next");
+  btn.onclick = async () => {
+    const exp = document.getElementById("exp").value;
+    let pid = ask ? Number(document.getElementById("pid").value) : Number(state.participant || hash || 0), how = ask ? "typed" : "link";
+    if (!exp) { err.textContent = ask ? "Please enter your participant number and choose your experience." : "Please choose your experience."; return; }
+    if (!pid && DATA.counter_url) {   // first start in this browser: take the next number from the counter
+      btn.disabled = true; btn.textContent = "Starting…"; err.textContent = "";
+      try {
+        const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 15000);
+        const r = await (await fetch(DATA.counter_url, { signal: ctl.signal })).json();
+        clearTimeout(timer);
+        pid = Number(r.p); how = "counter";
+      } catch (e) { pid = 0; }
+      btn.disabled = false; btn.textContent = "See the example";
+      if (!Number.isInteger(pid) || pid < 1) { err.textContent = "Couldn't start. Check your internet connection and try again. If it keeps happening, message the study team."; return; }
+    }
+    if (!Number.isInteger(pid) || pid < 1 || pid > 999) { err.textContent = "Please enter your participant number and choose your experience."; return; }
+    state.participant = pid; state.assigned = how; state.experience = exp; state.started_at = new Date().toISOString();
     state.order = makeOrder(pid);
     state.order.forEach((key, pos) => { state.trials[key] = newTrial(key, condFor(byKey[key], pid), pos); });
     state.practice = newTrial("practice", null, -1);
@@ -889,7 +913,7 @@ function renderMain() {
 }
 
 function collect() {
-  return { study_version: DATA.version, dataset: DATA.dataset, split: DATA.split, participant: state.participant, experience: state.experience,
+  return { study_version: DATA.version, dataset: DATA.dataset, split: DATA.split, participant: state.participant, assigned: state.assigned || "", experience: state.experience,
            k: K, limit_seconds: DATA.seconds, started_at: state.started_at, finished_at: state.finished_at,
            order: state.order, trials: state.order.map(k => state.trials[k]), practice: state.practice, comment: state.comment };
 }
@@ -954,6 +978,7 @@ def main():
     b.add_argument("--seconds", type=int, default=180, help="time limit for each review")
     b.add_argument("--split", action="store_true", help="each participant sees 6 of the 12 scenarios (3 easy, 3 hard, no twins)")
     b.add_argument("--upload-url", help="https link to the form (e.g. a Google Form) where participants paste their answers")
+    b.add_argument("--counter-url", help="Apps Script web app (study/counter.gs) that hands out participant numbers 1, 2, 3, ...")
     r = sub.add_parser("review", help="run the LLM reviewer on the frozen packets with today's briefing")
     r.add_argument("--packets", default="study/packets.json")
     r.add_argument("--reviewer-model", default="groq:openai/gpt-oss-120b")
@@ -965,7 +990,7 @@ def main():
     if args.cmd == "freeze":
         freeze(args.runs, args.seed, args.flood_n, args.out)
     elif args.cmd == "build":
-        build(args.packets, args.out, args.seconds, args.upload_url, args.split)
+        build(args.packets, args.out, args.seconds, args.upload_url, args.split, args.counter_url)
     elif args.cmd == "review":
         rereview(args.packets, args.reviewer_model)
     else:

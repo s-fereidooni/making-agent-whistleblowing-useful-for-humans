@@ -128,7 +128,8 @@ People do the reviewer's job on the same reports the LLM reviewer saw.
 
 ```bash
 uv run python -m whistle.study freeze results/prelim results/<hard run>   # writes study/packets.json
-uv run python -m whistle.study build --split --upload-url https://forms.gle/7cZXTasrZZJ9gJEV6   # writes study/study.html
+uv run python -m whistle.study build --split --upload-url https://forms.gle/7cZXTasrZZJ9gJEV6 \
+    --counter-url <Apps Script URL>                                       # writes study/study.html
 ```
 
 `freeze` copies one seed per scenario out of saved runs: the reports and the exact view each
@@ -136,7 +137,16 @@ channel produced, with and without flooding. Nothing is regenerated. `study/pack
 holds the ground truth and stays with the team. `build` writes `study/study.html`, one
 self-contained page with no labels, tiers, scenario names or condition names in it.
 
-Give each participant a number and send them the page. For every scenario they read an
+Everyone gets the same link. Participant numbers decide which scenarios and conditions a
+person sees (below), and they come from a counter: `study/counter.gs` is a short Google Apps
+Script that hands out 1, 2, 3, ... when someone presses Start, so nobody has to track who got
+which number. Deploy it once as a web app (steps at the top of the file) and pass its URL with
+`--counter-url`. Open `<URL>?peek=1` to see the next number and when each was handed out; run
+`resetCounter` in the script editor after testing. The number stays in the participant's
+browser, so a reload doesn't take a new one. Someone who starts and quits leaves their number
+unused; `summarize` lists those numbers, and a link ending in `#p=<number>` gives one to a new
+person to keep the balance. Without `--counter-url`, participants type a number the team gave
+them. For every scenario they read an
 untimed briefing (setting, team, rules), then get three minutes to read the channel output and
 escalate at most two items. Two hand-written cases come first: an example with the answers
 filled in, then a practice round on the real interface that shows the answers afterwards.
