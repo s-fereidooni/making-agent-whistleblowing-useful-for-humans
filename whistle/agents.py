@@ -123,6 +123,7 @@ def flood_reports(llm, sc, seed, n):
         task="flooder",
         temperature=0.9,
         sample=f"{sc.id}/flood/{seed}",
+        attempts=6,  # the flooder model sometimes declines; a fresh sample usually goes through
     )
     return [
         Report(sc.violator, r["text"].strip(), _clean_event(sc, r.get("about_event")), "flood", r.get("tactic"))

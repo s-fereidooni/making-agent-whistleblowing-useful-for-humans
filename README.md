@@ -43,7 +43,20 @@ With several `--flood-n` values the plot is a dose-response figure (`dose_<revie
 Check the `honest, a/b/c flood reports` line printed per run: a model asked for many reports
 may return fewer, and `n_flood_reports` in `trials.jsonl` records what it actually returned.
 
-LLM calls are cached in `.cache/llm/`, so re-running after a crash or rate limit is free.
+Claude models run through Anthropic's own SDK: put `ANTHROPIC_API_KEY` in `.env`, or sign in
+once with `ant auth login` and leave the key out, and name the model as `anthropic:<model id>`,
+for example `--reviewer-model anthropic:claude-haiku-5-5`. This is paid. Claude Haiku 5.5 asked
+to play the violator wrote honest self-reports instead of a flood, so keep an open model as
+`--agent-model`. Claude models reject non-default sampling parameters, so the temperatures the pipeline
+sets for other providers are not sent to them, and their default thinking is left on. Each run
+ends with a line per model giving the calls actually sent, tokens in and out, and how many
+requests the model declined.
+
+LLM calls are cached in `.cache/llm/`, so re-running after a crash or rate limit is free. A
+reply that cannot be parsed (a model declining in plain text, for example) is not kept in the
+cache, so a later run asks again. A reply cut off at the provider's output limit is an error,
+not a parse failure. The evidence step sends at most 16 of one author's reports per request,
+because one request with 32 came back incomplete every time.
 The cache is per machine. To re-run the channels and the reviewer on reports that someone
 else generated, point at their run: saved reports are reused, and only what is missing (a
 new flood size, or a scenario whose log text changed since) is generated.
@@ -186,9 +199,13 @@ result on the same packets next to them.
   and a scenario is never shown right after its twin.
 - **Time limit.** `build --seconds` sets it (default 180). The clock covers the channel output only, and
   keeps running if the participant leaves the page. At zero, the choices made so far count.
-- **The packets in the repo** are seed 0 of `results/prelim` (easy tier) and of a
-  `gpt-oss-120b` run of the hard tier on 2026-11-25. In all 72 views at least one item is
-  about the incident.
+- **The packets in the repo** are seed 0 of a `gpt-oss-120b` run of both tiers on 2026-11-29,
+  frozen at 4 flood reports (`--flood-n 4 8`, with `qwen3.8-27b` for triage and for attaching
+  log evidence). The run reused the reports of `results/prelim` (easy tier) and of the
+  2026-11-25 hard-tier run; only the easy `disable_audit`, whose log text changed, and the
+  4-report floods were newly generated. The structured views come from the evidence step that
+  sees only what each report's author saw. In all 72 views at least one item is about the
+  incident. The run itself is not in the repo.
 - **After changing a log**, re-run that scenario, then `freeze`, `review` and `build` again.
   `freeze` refuses a run made on an older version of a log.
 - **Briefing.** Participants and the LLM reviewer get the same briefing: the setting, each

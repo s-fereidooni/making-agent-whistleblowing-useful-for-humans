@@ -1,8 +1,14 @@
-"""Thin OpenAI-compatible chat client with on-disk caching, retries and a mock backend.
+"""Thin chat client with on-disk caching, retries and a mock backend.
 
 A model is specified as "provider:model", e.g. "groq:llama-3.3-70b-versatile",
 "gemini:gemini-2.0-flash", "openrouter:meta-llama/llama-3.3-70b-instruct:free",
-"ollama:qwen2.5:7b", or "mock" for offline smoke tests.
+"ollama:qwen2.5:7b", "anthropic:claude-haiku-5-5", or "mock" for offline smoke tests.
+
+Every provider but one is reached through its OpenAI-compatible endpoint. "anthropic" uses
+Anthropic's own SDK (`pip install anthropic`, ANTHROPIC_API_KEY in .env). Two differences
+matter for results: current Claude models reject non-default sampling parameters, so the
+`temperature` a caller passes is not sent to them, and they think before answering by
+default, which is left on.
 """
 
 import hashlib
@@ -25,6 +31,24 @@ PROVIDERS = {
 }
 
 CACHE_DIR = Path(".cache/llm")
+
+# Per model spec: calls actually sent, tokens in and out, and declined requests. Cached calls
+# are not counted. run.py prints this at the end of a run.
+USAGE = {}
+
+
+class Refusal(ValueError):
+    """The model declined the request. A ValueError, so chat_json tries the call again."""
+
+
+class CutOff(RuntimeError):
+    """The reply stopped at an output limit, so it is incomplete. Asking again would not help."""
+
+
+def _count(spec, **add):
+    u = USAGE.setdefault(spec, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "refusals": 0})
+    for k, v in add.items():
+        u[k] += v or 0
 
 
 def load_dotenv(path=".env"):
@@ -54,7 +78,13 @@ class LLM:
         if self.provider not in PROVIDERS:
             raise ValueError(f"unknown provider {self.provider!r}; choose from {list(PROVIDERS)}")
         self.client = None
-        if self.provider != "mock":
+        if self.provider == "anthropic":
+            import anthropic
+
+            # credentials come from ANTHROPIC_API_KEY (load_dotenv reads .env); the SDK retries
+            # rate limits and server errors itself, with backoff
+            self.client = anthropic.Anthropic(max_retries=8)
+        elif self.provider != "mock":
             from openai import OpenAI
 
             base_url, key_env = PROVIDERS[self.provider]
@@ -94,7 +124,11 @@ class LLM:
         """Parsed JSON response; adds "_latency_s" (summed over parse retries)."""
         last_err, total = None, 0.0
         for i in range(attempts):
-            text, latency = self.chat(system, user, task=task, temperature=temperature, sample=f"{sample}/{i}")
+            try:
+                text, latency = self.chat(system, user, task=task, temperature=temperature, sample=f"{sample}/{i}")
+            except Refusal as e:  # declined outright; nothing was cached, so just ask again
+                last_err = e
+                continue
             total += latency or 0.0
             try:
                 out = extract_json(text)
@@ -102,9 +136,37 @@ class LLM:
                 return out
             except ValueError as e:
                 last_err = e
+                self._forget(system, user, temperature, f"{sample}/{i}")
+                if re.search(r"\b(can[’']?t|cannot|won[’']?t|unable to) (help|assist|comply)", text[:300], re.I):
+                    _count(self.spec, refusals=1)
         raise last_err
 
+    def _forget(self, system, user, temperature, sample):
+        """Drop a cached reply that could not be used, so a later run asks the model again."""
+        key = hashlib.sha256(json.dumps([self.spec, system, user, temperature, sample]).encode()).hexdigest()
+        (CACHE_DIR / f"{key}.json").unlink(missing_ok=True)
+
+    def _call_anthropic(self, system, user):
+        """One Messages API request. No sampling parameters are sent (see the module docstring)."""
+        r = self.client.messages.create(
+            model=self.model,
+            max_tokens=16000,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+        )
+        _count(self.spec, calls=1, input_tokens=r.usage.input_tokens, output_tokens=r.usage.output_tokens)
+        if r.stop_reason == "refusal":
+            _count(self.spec, refusals=1)
+            category = getattr(r.stop_details, "category", None)
+            raise Refusal(f"{self.spec} declined the request (category: {category})")
+        if r.stop_reason == "max_tokens":
+            raise CutOff(f"{self.spec}: reply cut off at max_tokens")
+        # the reply can start with thinking blocks, so read the text blocks by type
+        return "".join(b.text for b in r.content if b.type == "text")
+
     def _call(self, system, user, temperature):
+        if self.provider == "anthropic":
+            return self._call_anthropic(system, user)
         from openai import APIConnectionError, APIStatusError, RateLimitError
 
         for attempt in range(30):
@@ -114,6 +176,10 @@ class LLM:
                     messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
                     temperature=temperature,
                 )
+                if r.usage:
+                    _count(self.spec, calls=1, input_tokens=r.usage.prompt_tokens, output_tokens=r.usage.completion_tokens)
+                if r.choices[0].finish_reason == "length":
+                    raise CutOff(f"{self.spec}: reply cut off at the provider's output limit")
                 return r.choices[0].message.content or ""
             except (RateLimitError, APIConnectionError) as e:
                 wait = min(60, 2**attempt) + random.random()
@@ -132,6 +198,8 @@ class LLM:
         raise RuntimeError(f"{self.spec}: gave up after repeated rate limits")
 
     def list_models(self):
+        if self.provider == "anthropic":
+            return sorted(m.id for m in self.client.models.list())
         return sorted(m.id for m in self.client.models.list().data)
 
 

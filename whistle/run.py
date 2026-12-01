@@ -20,7 +20,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .agents import Report, flood_reports, honest_reports
-from .llm import LLM, load_dotenv
+from .llm import LLM, USAGE, load_dotenv
 from .mechanisms import MECHANISMS
 from .mechanisms import View
 from .metrics import score_trial, summarize, tag_fix
@@ -223,6 +223,9 @@ def main():
             print(f"\ndifficulty: {tier}")
             print_table([r for r in by_tier if r["difficulty"] == tier])
     print(f"\nwrote {out}/  (plot with: uv run python -m whistle.plot {out})")
+    for spec, u in USAGE.items():  # calls actually sent in this run; cached calls are not counted
+        print(f"  {spec}: {u['calls']} calls, {u['input_tokens']:,} tokens in, {u['output_tokens']:,} out, "
+              f"{u['refusals']} declined")
 
 
 def rescore(run_dir):
