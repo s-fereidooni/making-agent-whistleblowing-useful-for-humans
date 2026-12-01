@@ -136,7 +136,9 @@ channel produced, with and without flooding. Nothing is regenerated. `study/pack
 holds the ground truth and stays with the team. `build` writes `study/study.html`, one
 self-contained page with no labels, tiers, scenario names or condition names in it.
 
-Give each participant a number and send them the page. For every scenario they read an
+Send everyone the same link; nobody needs a number. When someone presses Start, the page picks one of the 12 assignments (which 6 scenarios, and which condition each) at random.
+`summarize` shows how many people got each one; to even them out, send new people a link ending in `#p=N`
+(N = 1 to 12), which gives assignment N. For every scenario they read an
 untimed briefing (setting, team, rules), then get three minutes to read the channel output and
 escalate at most two items. Two hand-written cases come first: an example with the answers
 filled in, then a practice round on the real interface that shows the answers afterwards.
@@ -178,7 +180,8 @@ result on the same packets next to them.
   flooding on or off) goes with each scenario. With `--split` (the plan for the class study,
   about 26 minutes), each participant sees 6 of the 12 scenarios: 3 easy and 3 hard, never
   both twins of a pair, and every condition once. Each scenario-condition pair is seen once per
-  twelve participants, so use numbers 1 to 12, 1 to 24, and so on. Without `--split`, each
+  twelve assignments, so exact balance needs every assignment equally often; random assignment
+  gets close on average, and `#p=N` links fill the gaps. Without `--split`, each
   participant sees all 12 and the rotation is six. Scenario order is random per participant,
   and a scenario is never shown right after its twin.
 - **Time limit.** `build --seconds` sets it (default 180). The clock covers the channel output only, and

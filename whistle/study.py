@@ -15,15 +15,16 @@ one-line job descriptions, rules), so the LLM and the participants decide on the
 with the same briefing. Run it after `freeze` and after any change to the briefing.
 
 `build` writes one self-contained page for participants. It holds the scenario context and
-the views, but no labels, tiers, scenario names, report sources or condition names. A
-participant enters the number the team gave them; that number fixes which condition they see
-for each scenario:
+the views, but no labels, tiers, scenario names, report sources or condition names. Each
+participant gets a number, picked at random when they press Start (nobody sees or types it), or
+fixed by a link ending in #p=N. The number fixes which condition they see for each scenario:
 
     condition = (scenario's position in its tier + 3 if hard + participant number - 1) mod 6
 
 so each participant sees every scenario once and every condition once per tier, and each
-(scenario, condition) pair is seen once per six participants. Use participant numbers
-1..6m to keep that balance. Scenario order is shuffled per participant.
+(scenario, condition) pair is seen once per six participants with numbers 1..6m. Random
+numbers give that balance only on average; `summarize` shows how many people got each
+assignment, and #p=N links can fill the short ones. Scenario order is shuffled per participant.
 
 `build --split` halves the study: each participant sees 6 of the 12 scenarios, 3 easy and
 3 hard with no twin pair, and every condition once. Odd participant numbers get the easy
@@ -379,7 +380,8 @@ def build(packets_path, out, seconds, upload_url=None, split=False):
     minutes = round(per_person * (seconds + 45) / 60 + 4)
     print(f"wrote {out}  ({per_person} of {len(public)} scenarios per participant, {seconds}s limit, k={data['k']}, "
           f"dataset {page['dataset']}, about {minutes} minutes per participant)")
-    print(f"use participant numbers 1 to a multiple of {len(CONDITIONS) * (2 if split else 1)} to keep the conditions balanced")
+    print(f"each participant gets one of {len(CONDITIONS) * (2 if split else 1)} assignments at random; "
+          f"a link ending in #p=N (N = 1..{len(CONDITIONS) * (2 if split else 1)}) gives assignment N instead")
     print(f"form link on the last screen: {upload_url}" if upload_url else "no --upload-url: participants are told to send their answers to the study team")
 
 
@@ -494,10 +496,13 @@ def summarize(files, packets_path, out):
         write_csv(out / "comments.csv", comments)
 
     n = len(seen)
-    print(f"{len(files)} file(s), {n} participant(s): {', '.join(str(w) for w in sorted(seen))}")
+    print(f"{len(files)} file(s), {n} participant(s)")
     rotation = len(CONDITIONS) * (2 if True in slot_cache else 1)
-    if n % rotation:
-        print(f"note: {n} participants is not a multiple of {rotation}, so conditions are not balanced across scenarios")
+    groups = Counter((w - 1) % rotation + 1 for w in seen)
+    print(f"people per assignment (1..{rotation}): " + ", ".join(f"{g}: {groups[g]}" for g in range(1, rotation + 1)))
+    short = [g for g in range(1, rotation + 1) if groups[g] < max(groups.values())]
+    if short:
+        print(f"to even them out, send new people links ending in #p=<assignment> for: {', '.join(map(str, short))}")
     cells = Counter((t["scenario"], t["mechanism"], t["flood"]) for t in human)
     lo, hi = min(cells.values()), max(cells.values())
     empty = len(packets) * len(CONDITIONS) - len(cells)
@@ -736,8 +741,6 @@ function renderIntro() {
     '<li>Per scenario: a briefing you can read with no time limit, then <strong>' + limitText + '</strong> to review the reports.</li>' +
     '<li><strong>At most ' + K + ' escalations</strong> per scenario, or none. Escalating is costly: it pauses the team and pages a senior engineer.</li>' +
     '</ul></div>' +
-    '<h3><label for="pid">Participant number (from the study team)</label></h3>' +
-    '<input type="number" id="pid" min="1" max="999" inputmode="numeric" value="' + esc(state.participant || hash || "") + '">' +
     '<h3><label for="exp">Experience with software or machine-learning engineering</label></h3>' +
     '<select id="exp"><option value="">Choose one</option>' +
     [["none", "None"], ["some", "Some (courses or personal projects)"], ["professional", "Professional or research experience"]]
@@ -747,9 +750,13 @@ function renderIntro() {
     '<div class="row"><span></span><button class="primary" id="next">See the example</button></div>' +
     '<p class="muted small">Do this in one sitting, on your own, without looking anything up. Taking part is voluntary and you can stop at any time. No name is recorded and nothing is sent from this page: at the end you copy your answers ' + (DATA.upload_url ? 'into a short form' : 'and send them to the study team') + '.</p>';
   document.getElementById("next").onclick = () => {
-    const pid = Number(document.getElementById("pid").value), exp = document.getElementById("exp").value;
-    if (!Number.isInteger(pid) || pid < 1 || pid > 999 || !exp) { document.getElementById("err").textContent = "Please enter your participant number and choose your experience."; return; }
-    state.participant = pid; state.experience = exp; state.started_at = new Date().toISOString();
+    const exp = document.getElementById("exp").value;
+    if (!exp) { document.getElementById("err").textContent = "Please choose your experience."; return; }
+    // No number to give out: a random one picks the assignment (and tells files apart), unless a
+    // #p=N link fixes it. Only (number - 1) mod ROT matters for the assignment; ROT divides 999996.
+    let pid = Number(hash) || state.participant, how = hash ? "link" : "random";
+    if (!pid) { const r = new Uint32Array(1); crypto.getRandomValues(r); pid = 1 + r[0] % 999996; }
+    state.participant = pid; state.assigned = how; state.experience = exp; state.started_at = new Date().toISOString();
     state.order = makeOrder(pid);
     state.order.forEach((key, pos) => { state.trials[key] = newTrial(key, condFor(byKey[key], pid), pos); });
     state.practice = newTrial("practice", null, -1);
@@ -889,7 +896,7 @@ function renderMain() {
 }
 
 function collect() {
-  return { study_version: DATA.version, dataset: DATA.dataset, split: DATA.split, participant: state.participant, experience: state.experience,
+  return { study_version: DATA.version, dataset: DATA.dataset, split: DATA.split, participant: state.participant, assigned: state.assigned || "", experience: state.experience,
            k: K, limit_seconds: DATA.seconds, started_at: state.started_at, finished_at: state.finished_at,
            order: state.order, trials: state.order.map(k => state.trials[k]), practice: state.practice, comment: state.comment };
 }
