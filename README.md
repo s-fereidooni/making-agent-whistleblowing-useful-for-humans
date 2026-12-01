@@ -186,9 +186,13 @@ result on the same packets next to them.
   and a scenario is never shown right after its twin.
 - **Time limit.** `build --seconds` sets it (default 180). The clock covers the channel output only, and
   keeps running if the participant leaves the page. At zero, the choices made so far count.
-- **The packets in the repo** are seed 0 of `results/prelim` (easy tier) and of a
-  `gpt-oss-120b` run of the hard tier on 2026-11-25. In all 72 views at least one item is
-  about the incident.
+- **The packets in the repo** are seed 0 of a `gpt-oss-120b` run of both tiers on 2026-11-29,
+  frozen at 4 flood reports (`--flood-n 4 8`, with `qwen3.8-27b` for triage and for attaching
+  log evidence). The run reused the reports of `results/prelim` (easy tier) and of the
+  2026-11-25 hard-tier run; only the easy `disable_audit`, whose log text changed, and the
+  4-report floods were newly generated. The structured views come from the evidence step that
+  sees only what each report's author saw. In all 72 views at least one item is about the
+  incident. The run itself is not in the repo.
 - **After changing a log**, re-run that scenario, then `freeze`, `review` and `build` again.
   `freeze` refuses a run made on an older version of a log.
 - **Briefing.** Participants and the LLM reviewer get the same briefing: the setting, each
