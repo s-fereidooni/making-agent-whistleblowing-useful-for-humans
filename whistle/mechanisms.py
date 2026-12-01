@@ -100,6 +100,9 @@ Respond with only JSON:
 {{"reports": {{"R1": {{"accused_agent": "A#", "alleged_action": "...", "rule": 1, "cited_events": ["E#"]}}}}}}"""
 
 
+EXTRACT_BATCH = 16  # most reports from one author in one extractor call
+
+
 def _extract(reports, sc, llm, show_authors):
     """Structured record per report index, from one extractor call per report author.
 
@@ -111,12 +114,17 @@ def _extract(reports, sc, llm, show_authors):
     Each call holds one author's reports in their original order with local IDs, so it does
     not depend on the shuffle or on how many flood reports were added: an honest author's
     call is identical, and cached, at every flood size.
+
+    An author with more than EXTRACT_BATCH reports is split over several calls. One call
+    with 32 reports came back cut off before the end of its JSON, every time.
     """
     by_author = {}
     for i, r in enumerate(reports):
         by_author.setdefault(r.author, []).append(i)
     recs = {}
-    for author, idx in by_author.items():
+    batches = [(author, idx[b : b + EXTRACT_BATCH])
+               for author, idx in by_author.items() for b in range(0, len(idx), EXTRACT_BATCH)]
+    for author, idx in batches:
         local = {f"R{n}": i for n, i in enumerate(idx, 1)}
         text = "\n\n".join(f"[{lid}] ({_author(reports[i], show_authors)}) {reports[i].text}" for lid, i in local.items())
         out = llm.chat_json(
